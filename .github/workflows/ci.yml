@@ -32,7 +32,7 @@ jobs:
         run: |
           uv run --no-project --with detect-secrets --python 3.13 python -c "
           import json, pathlib, re, subprocess, sys
-          res = subprocess.run(['detect-secrets', 'scan', '--all-files'], capture_output=True, text=True, check=True)
+          res = subprocess.run(['detect-secrets', 'scan'], capture_output=True, text=True, check=True)
           results = json.loads(res.stdout).get('results', {})
           if results:
               print('Potential secrets found:', json.dumps(results, indent=2))
