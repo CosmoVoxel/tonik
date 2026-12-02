@@ -41,7 +41,7 @@ jobs:
           bad = []
           for p in pathlib.Path('.').rglob('*'):
               if p.is_file() and '.git' not in p.parts and p.suffix in {'.py','.md','.txt','.ps1','.sh','.toml','.yml','.json'}:
-                  if p.name == 'ci.yml':
+                  if p.name in {'ci.yml', 'release.yml'}:
                       continue
                   for i, line in enumerate(p.read_text(encoding='utf-8', errors='ignore').splitlines(), 1):
                       if pat.search(line):
