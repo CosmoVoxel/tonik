@@ -69,6 +69,8 @@ irm https://raw.githubusercontent.com/CosmoVoxel/tonik/main/install.ps1 | iex
 curl -fsSL https://raw.githubusercontent.com/CosmoVoxel/tonik/main/install.sh | sh
 ```
 
+**Common commands:**
+```powershell
 # Pipe multi-line text from stdin
 "Build finished." | uv run --no-project tonik.py
 
