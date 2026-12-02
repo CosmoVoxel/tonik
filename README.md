@@ -2,7 +2,7 @@
 
 # tonik
 
-**Minimal Windows bottom-pill TTS player and FastMCP server powered by Supertonic.**
+**Let your AI agents speak short status summaries aloud — queued and played offline in a minimal bottom-screen pill, so you don't have to read walls of logs.**
 
 [![Python 3.11-3.14](https://img.shields.io/badge/python-3.11--3.14-0A0A0A?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![uv](https://img.shields.io/badge/uv-PEP%20723-EF4444?style=flat-square)](https://docs.astral.sh/uv/)
