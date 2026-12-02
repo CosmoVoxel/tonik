@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-uv@v5
+      - name: Syntax & secret/path guardrails
+        run: |
+          python -m py_compile tonik.py ui.py states.py audio.py ipc.py mcp_server.py
+          uv run --no-project --with detect-secrets --python 3.13 python -c "
+          import json, pathlib, re, subprocess, sys
+          res = subprocess.run(['detect-secrets', 'scan', '--all-files'], capture_output=True, text=True, check=True)
+          results = json.loads(res.stdout).get('results', {})
+          if results:
+              print('Potential secrets found:', json.dumps(results, indent=2))
+              sys.exit(1)
+          pat = re.compile(r'([A-Za-z]:\\\\Users\\\\|/Users/|/home/|D:\\\\SZT)', re.I)
+          for p in pathlib.Path('.').rglob('*'):
+              if p.is_file() and '.git' not in p.parts and p.suffix in {'.py','.md','.txt','.ps1','.sh','.toml','.yml','.json'}:
+                  if p.name in {'ci.yml', 'release.yml'}:
+                      continue
+                  for i, line in enumerate(p.read_text(encoding='utf-8', errors='ignore').splitlines(), 1):
+                      if pat.search(line):
+                          raise SystemExit(f'Hardcoded local path {p}:{i}: {line.strip()}')
+          "
+
+  build:
+    needs: guardrails
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-amd64
+            ext: .exe
+          - os: ubuntu-latest
+            target: linux-amd64
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux runtime libs
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2 libegl1 libxkbcommon0 libdbus-1-3 binutils
+
+      - uses: actions/setup-uv@v5
+
+      - name: Build tonik & tonik-mcp binaries
+        shell: bash
+        run: |
+          uv venv --python 3.13 .build-venv
+          uv pip install --python .build-venv -e . pyinstaller
+          if [ -f .build-venv/Scripts/pyinstaller.exe ]; then
+            PYI=.build-venv/Scripts/pyinstaller.exe
+          else
+            PYI=.build-venv/bin/pyinstaller
+          fi
+          "$PYI" --onefile --noconfirm --paths . --name tonik-${{ matrix.target }} tonik.py
+          "$PYI" --onefile --noconfirm --paths . --name tonik-mcp-${{ matrix.target }} \
+            --exclude-module supertonic --exclude-module onnxruntime --exclude-module numpy \
+            --exclude-module sounddevice --exclude-module PySide6.QtWidgets --exclude-module PySide6.QtGui \
+            mcp_server.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tonik-${{ matrix.target }}
+          path: |
+            dist/tonik-${{ matrix.target }}${{ matrix.ext }}
+            dist/tonik-mcp-${{ matrix.target }}${{ matrix.ext }}
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Upload binaries to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* --prerelease --generate-notes
+          fi

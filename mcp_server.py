@@ -54,5 +54,9 @@ def status() -> dict:
     return query_remote_status()
 
 
-if __name__ == "__main__":
+def main() -> None:
     mcp.run()
+
+
+if __name__ == "__main__":
+    main()

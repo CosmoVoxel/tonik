@@ -39,11 +39,14 @@ DEFAULT_VOICES = ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"]
 def _autostart_target(warm: bool = False) -> tuple[Path, str]:
     """Return (startup_file_path, file_content) for Windows or Linux XDG."""
     warm_flag = " --warm" if warm else ""
-    script = Path(__file__).resolve()
+    if getattr(sys, "frozen", False):
+        launch = f'"{sys.executable}" serve{warm_flag}'
+    else:
+        launch = f'uv run --no-project "{Path(__file__).resolve()}" serve{warm_flag}'
+
     if sys.platform == "win32":
         path = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup/tonik-serve.vbs"
-        cmd = f'uv run --no-project "{script}" serve{warm_flag}'
-        content = f'CreateObject("WScript.Shell").Run "{cmd.replace(chr(34), chr(34)*2)}", 0, False\n'
+        content = f'CreateObject("WScript.Shell").Run "{launch.replace(chr(34), chr(34)*2)}", 0, False\n'
         return path, content
     if sys.platform.startswith("linux"):
         cfg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
@@ -53,7 +56,7 @@ def _autostart_target(warm: bool = False) -> tuple[Path, str]:
             "Type=Application\n"
             "Name=tonik\n"
             "Comment=Minimal Supertonic TTS daemon\n"
-            f'Exec=uv run --no-project "{script}" serve{warm_flag}\n'
+            f"Exec={launch}\n"
             "Terminal=false\n"
             "X-GNOME-Autostart-enabled=true\n"
         )
@@ -295,9 +298,13 @@ def update(
         console.print("[green]Model cache ready.[/]")
 
 
-if __name__ == "__main__":
+def main() -> None:
     raw = sys.argv[1:]
     known = {"speak", "serve", "status", "stop", "autostart", "doctor", "update", "voices", "devices", "--help", "-h"}
     if not raw or (raw[0] not in known and not raw[0].startswith("-")):
         sys.argv = [sys.argv[0], "speak", *raw]
     app()
+
+
+if __name__ == "__main__":
+    main()

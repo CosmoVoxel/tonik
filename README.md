@@ -36,7 +36,28 @@
 
 ## Quick Start
 
-### 1. Install (shallow clone, zero project pollution)
+### Option 1: Install as global CLI tools via `uv` (recommended)
+
+```powershell
+uv tool install git+https://github.com/CosmoVoxel/tonik.git
+```
+
+This installs two global commands on your `PATH` (`tonik` and `tonik-mcp`):
+
+```powershell
+tonik "Build finished. Three files updated."
+tonik serve
+tonik autostart install
+tonik doctor
+```
+
+### Option 2: Standalone binaries (no Python or `uv` required)
+
+Download the prebuilt executables from [GitHub Releases](https://github.com/CosmoVoxel/tonik/releases):
+- **Windows**: `tonik-windows-amd64.exe` and `tonik-mcp-windows-amd64.exe`
+- **Linux**: `tonik-linux-amd64` and `tonik-mcp-linux-amd64`
+
+### Option 3: One-line script installer (`uv run`)
 
 **Windows (PowerShell):**
 ```powershell
@@ -47,18 +68,6 @@ irm https://raw.githubusercontent.com/CosmoVoxel/tonik/main/install.ps1 | iex
 ```sh
 curl -fsSL https://raw.githubusercontent.com/CosmoVoxel/tonik/main/install.sh | sh
 ```
-
-Or clone manually without history:
-```bash
-git clone --depth 1 --single-branch https://github.com/CosmoVoxel/tonik.git
-cd tonik
-```
-
-### 2. Run
-
-```powershell
-# Speak text directly
-uv run --no-project tonik.py "Build finished. Three files updated."
 
 # Pipe multi-line text from stdin
 "Build finished." | uv run --no-project tonik.py
@@ -108,14 +117,13 @@ uv run --no-project tonik.py update
 uv run --no-project --refresh tonik.py doctor
 ```
 
-Add to `~/.gemini/config/mcp_config.json`:
+Add to `~/.gemini/config/mcp_config.json` (using `tonik-mcp` from Option 1/2, or `uv run`):
 
 ```json
 {
   "mcpServers": {
     "tonik": {
-      "command": "uv",
-      "args": ["run", "--no-project", "/path/to/tonik/mcp_server.py"]
+      "command": "tonik-mcp"
     }
   }
 }
