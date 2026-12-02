@@ -1,0 +1,13 @@
+# Changelog
+
+All notable changes to `tonik` are documented here.
+
+## [0.4.0] - 2026-12-02
+
+### Added
+- User-session daemon (`tonik serve`, `status`, `stop`) with 3-state lifecycle (`off` -> `idle` -> `working`) and 0% CPU idle.
+- Windows Startup integration (`tonik autostart install|uninstall|status`).
+- Local IPC FIFO queue (`QLocalServer` / `QLocalSocket`) with `+N` queue badge on the pill.
+- Minimal `FastMCP` server (`mcp_server.py`) exposing `speak` and `status` tools with built-in agent instructions.
+- Detached PowerShell launcher (`tonik.ps1`).
+- State pattern (`PillState` hierarchy in `states.py`), `typer` + `rich` CLI, and `PolyForm-Noncommercial-1.0.0` license.

@@ -1,0 +1,26 @@
+# tonik — LLM Project Index
+
+> Minimal Windows bottom-pill TTS player and FastMCP server using Supertonic (`uv run --no-project`).
+
+## Read First
+
+- `README.md`: user quickstart, CLI commands, MCP config.
+- `ARCHITECTURE.md`: module boundaries, `PillState` classes, `QLocalServer` IPC, Windows desktop isolation.
+- `AGENTS.md`: mandatory agent workflow (MCP `status` -> `speak`, `humanizer` compression, `--no-ui` / `caveman` fallbacks).
+- `CONTRIBUTING.md`: coding & PR rules (AI-assisted contributions allowed).
+
+## Files
+
+- `tonik.py`: Typer + Rich CLI (`speak`, `serve`, `status`, `stop`, `autostart`, `doctor`, `voices`, `devices`, `update`).
+- `ui.py`: PySide6 frameless bottom pill (`TonikPill`), `SynthWorker`, `show_or_enqueue`, `run_daemon`.
+- `states.py`: `PillState` ABC (`SynthesizingState`, `SpeakingState`, `PausedState`, `ErrorState`).
+- `audio.py`: `AudioPlayer` (`sounddevice`) and `detect_language`.
+- `ipc.py`: `SpeechRequest`, `SpeechQueueServer`, `try_enqueue_remote`, `query_remote_status`, `stop_remote_daemon`.
+- `mcp_server.py`: FastMCP (`mcp>=1.0.0,<2`) server with `speak` and `status` tools.
+- `tonik.ps1`: Detached Windows PowerShell launcher.
+
+## Core Rules for Agents
+
+1. Always read `README.md`, `ARCHITECTURE.md`, and `AGENTS.md` before editing or calling `tonik`.
+2. Compress spoken reports to 1–3 plain sentences (15–40 words) with `humanizer` rules before calling `speak`.
+3. Never use `tonik` UI from a sandboxed shell expecting it on `Default` desktop; rely on user-session `tonik serve` or `--no-ui`.

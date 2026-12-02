@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PortAudio on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2 libegl1 libxkbcommon0 libdbus-1-3
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Syntax check
+        run: python -m py_compile tonik.py ui.py states.py audio.py ipc.py mcp_server.py
+
+      - name: CLI & catalog check
+        run: |
+          uv run --no-project tonik.py --help
+          uv run --no-project tonik.py voices
+
+      - name: State & language unit checks
+        run: |
+          uv run --no-project --with PySide6 --with numpy --python 3.13 python -c "
+          import numpy as np
+          from audio import detect_language, format_time
+          from states import SynthesizingState, SpeakingState, PausedState, ErrorState
+          assert detect_language('Hello') == 'en'
+          assert detect_language('Привет') == 'ru'
+          assert format_time(65) == '1:05'
+          lv = np.zeros(18, dtype=np.float32)
+          assert SynthesizingState().status_text('x') == 'Preparing audio...'
+          assert SpeakingState().status_text('hi') == 'hi'
+          assert 'Paused' in PausedState().status_text('hi')
+          assert ErrorState('boom').time_text(None) == '!'
+          "
+
+      - name: FastMCP server import check
+        run: |
+          uv run --no-project --with "mcp>=1.0.0,<2" --with PySide6 --python 3.13 python -c "
+          import mcp_server
+          names = [t.name for t in mcp_server.mcp._tool_manager.list_tools()]
+          assert names == ['speak', 'status'], names
+          "
+
+      - name: Linux daemon & autostart lifecycle check
+        if: runner.os == 'Linux'
+        run: |
+          uv run --no-project tonik.py doctor || true
+          uv run --no-project tonik.py autostart install
+          uv run --no-project tonik.py autostart status | grep -q "enabled"
+          test -f "$HOME/.config/autostart/tonik-serve.desktop"
+          uv run --no-project tonik.py autostart uninstall
+          uv run --no-project tonik.py autostart status | grep -q "disabled"
+          uv run --no-project tonik.py serve &
+          for i in $(seq 1 30); do
+            if uv run --no-project tonik.py status | grep -q "idle"; then break; fi
+            sleep 0.5
+          done
+          uv run --no-project tonik.py status | grep -q "idle"
+          uv run --no-project tonik.py stop
+          sleep 0.5
+          uv run --no-project tonik.py status | grep -q "off"

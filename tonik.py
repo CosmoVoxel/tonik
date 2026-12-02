@@ -1,0 +1,303 @@
+# /// script
+# requires-python = ">=3.11,<3.15"
+# dependencies = [
+#   "supertonic>=1.3.1",
+#   "PySide6>=6.7.0",
+#   "sounddevice>=0.5.0",
+#   "numpy>=1.26.0",
+#   "typer>=0.15.0",
+#   "rich>=13.9.0",
+# ]
+# ///
+"""tonik — Minimal Windows bottom-pill TTS player powered by Supertonic."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Annotated, Optional
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from audio import AudioPlayer, detect_language  # noqa: E402
+from ipc import SpeechRequest, query_remote_status, stop_remote_daemon  # noqa: E402
+from ui import run_daemon, show_or_enqueue  # noqa: E402
+
+APP_NAME = "tonik"
+APP_VERSION = "0.5.0"
+DEFAULT_VOICES = ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"]
+
+
+def _autostart_target(warm: bool = False) -> tuple[Path, str]:
+    """Return (startup_file_path, file_content) for Windows or Linux XDG."""
+    warm_flag = " --warm" if warm else ""
+    script = Path(__file__).resolve()
+    if sys.platform == "win32":
+        path = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup/tonik-serve.vbs"
+        cmd = f'uv run --no-project "{script}" serve{warm_flag}'
+        content = f'CreateObject("WScript.Shell").Run "{cmd.replace(chr(34), chr(34)*2)}", 0, False\n'
+        return path, content
+    if sys.platform.startswith("linux"):
+        cfg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        path = cfg / "autostart" / "tonik-serve.desktop"
+        content = (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=tonik\n"
+            "Comment=Minimal Supertonic TTS daemon\n"
+            f'Exec=uv run --no-project "{script}" serve{warm_flag}\n'
+            "Terminal=false\n"
+            "X-GNOME-Autostart-enabled=true\n"
+        )
+        return path, content
+    raise typer.BadParameter(f"Autostart not supported on {sys.platform}")
+
+app = typer.Typer(
+    name=APP_NAME,
+    help="Minimal Windows bottom-pill TTS player powered by Supertonic.",
+    add_completion=False,
+    rich_markup_mode="rich",
+)
+console = Console()
+
+
+def run_headless(req: SpeechRequest) -> int:
+    from supertonic import TTS
+
+    with console.status("[bold white]Synthesizing audio...[/]", spinner="dots"):
+        tts = TTS(model=req.model, auto_download=True)
+        style = tts.get_voice_style(voice_name=req.voice)
+        wav, _ = tts.synthesize(
+            text=req.text,
+            voice_style=style,
+            total_steps=req.steps,
+            speed=req.speed,
+            lang=req.lang or detect_language(req.text),
+        )
+        if req.save:
+            tts.save_audio(wav, req.save)
+
+    player = AudioPlayer(wav, int(tts.sample_rate), device=req.device)
+    player.start()
+    try:
+        while not player.is_finished:
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        player.stop()
+        return 130
+    player.stop()
+    return 0
+
+
+@app.command()
+def speak(
+    text: Annotated[Optional[list[str]], typer.Argument(help="Text to speak (reads stdin if omitted)")] = None,
+    voice: Annotated[str, typer.Option(help="Voice style (M1-M5, F1-F5)")] = "M1",
+    lang: Annotated[Optional[str], typer.Option(help="ISO language code (auto-detected if omitted)")] = None,
+    speed: Annotated[float, typer.Option(help="Speech speed multiplier")] = 1.05,
+    steps: Annotated[int, typer.Option(help="Synthesis steps (5-12)")] = 8,
+    model: Annotated[str, typer.Option(help="Supertonic model name")] = "supertonic-3",
+    device: Annotated[Optional[int], typer.Option(help="Output audio device index")] = None,
+    save: Annotated[Optional[str], typer.Option(help="Optional path to save WAV output")] = None,
+    no_ui: Annotated[bool, typer.Option("--no-ui", help="Play audio without the popup UI")] = False,
+) -> None:
+    """Speak text aloud with the Windows bottom-pill UI (queues if daemon is running)."""
+    joined = " ".join(text).strip() if text else ""
+    if not joined and not sys.stdin.isatty():
+        joined = sys.stdin.read().strip()
+    if not joined:
+        console.print("[red]No text provided.[/] Pass text or pipe via stdin.")
+        raise typer.Exit(code=2)
+
+    req = SpeechRequest(
+        text=joined, voice=voice, lang=lang, speed=speed, steps=steps, model=model, device=device, save=save
+    )
+    code = run_headless(req) if no_ui else show_or_enqueue(req)
+    raise typer.Exit(code=code)
+
+
+@app.command()
+def serve(
+    warm: Annotated[bool, typer.Option("--warm", help="Preload Supertonic model at startup")] = False,
+    model: Annotated[str, typer.Option(help="Model to preload when --warm is set")] = "supertonic-3",
+    voice: Annotated[str, typer.Option(help="Voice style to preload when --warm is set")] = "M1",
+) -> None:
+    """Run tonik as a low-overhead user-session daemon (off -> idle -> working)."""
+    raise typer.Exit(code=run_daemon(warm=warm, model=model, voice=voice))
+
+
+@app.command()
+def status() -> None:
+    """Show daemon state (off, idle, or working) and queued items."""
+    from PySide6.QtWidgets import QApplication
+
+    _app = QApplication.instance() or QApplication(sys.argv)
+    info = query_remote_status()
+    state = info.get("state", "off")
+    color = {"off": "bright_black", "idle": "green", "working": "red"}.get(state, "white")
+    console.print(f"State: [{color} bold]{state}[/]  Queued: [bold]{info.get('queued', 0)}[/]")
+
+
+@app.command()
+def stop() -> None:
+    """Stop a running tonik serve daemon."""
+    from PySide6.QtWidgets import QApplication
+
+    _app = QApplication.instance() or QApplication(sys.argv)
+    if stop_remote_daemon():
+        console.print("[green]Daemon stopped.[/]")
+    else:
+        console.print("[yellow]Daemon is not running (off).[/]")
+
+
+@app.command()
+def autostart(
+    action: Annotated[str, typer.Argument(help="install | uninstall | status")] = "status",
+    warm: Annotated[bool, typer.Option("--warm", help="Preload model on login")] = False,
+) -> None:
+    """Manage login autostart for tonik serve (Windows Startup or Linux XDG)."""
+    target, content = _autostart_target(warm=warm)
+    if action == "install":
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        console.print(f"[green]Installed:[/] {target}")
+    elif action == "uninstall":
+        if target.exists():
+            target.unlink()
+            console.print(f"[green]Removed:[/] {target}")
+        else:
+            console.print("[yellow]Not installed.[/]")
+    else:
+        exists = target.exists()
+        console.print(f"Autostart: [{'green' if exists else 'bright_black'}]{'enabled' if exists else 'disabled'}[/] ({target})")
+
+
+@app.command()
+def doctor(
+    test_audio: Annotated[bool, typer.Option("--test-audio", help="Speak a short test phrase")] = False,
+    voice: Annotated[str, typer.Option(help="Voice for --test-audio")] = "M1",
+    no_ui: Annotated[bool, typer.Option("--no-ui", help="Run --test-audio without popup UI")] = False,
+) -> None:
+    """Check Python, Windows audio devices, ONNX Runtime, and Supertonic."""
+    table = Table(title=f"{APP_NAME} v{APP_VERSION} — environment check", border_style="bright_black")
+    table.add_column("Component", style="bold white")
+    table.add_column("Status")
+    ok = True
+
+    table.add_row("Python", f"[green]{sys.version.split()[0]}[/] ({sys.executable})")
+    for label, mod_name in [("supertonic", "supertonic"), ("onnxruntime", "onnxruntime"), ("PySide6", "PySide6")]:
+        try:
+            mod = __import__(mod_name)
+            extra = f" ({', '.join(mod.get_available_providers())})" if mod_name == "onnxruntime" else ""
+            table.add_row(label, f"[green]{getattr(mod, '__version__', 'ok')}[/]{extra}")
+        except Exception as exc:
+            table.add_row(label, f"[red]ERROR:[/] {exc}")
+            ok = False
+
+    try:
+        import sounddevice as sd
+
+        idx = sd.default.device[1]
+        devs = sd.query_devices()
+        name = devs[idx]["name"] if idx is not None and idx >= 0 else "none"
+        table.add_row("Audio out", f"[green]{name}[/] (index {idx})")
+    except Exception as exc:
+        table.add_row("Audio out", f"[red]ERROR:[/] {exc}")
+        ok = False
+
+    caches = list(Path.home().glob(".cache/supertonic*"))
+    table.add_row(
+        "Model cache",
+        ", ".join(str(d) for d in caches) if caches else "[yellow]not downloaded yet (downloads on first run)[/]",
+    )
+    console.print(table)
+
+    if test_audio and ok:
+        req = SpeechRequest(text="Tonik audio check complete.", voice=voice, lang="en")
+        code = run_headless(req) if no_ui else show_or_enqueue(req)
+        raise typer.Exit(code=code)
+
+    if not ok:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def voices() -> None:
+    """List available models, voices, and languages."""
+    import supertonic
+
+    table = Table(title="Supertonic catalog", border_style="bright_black")
+    table.add_column("Field", style="bold white")
+    table.add_column("Values")
+    table.add_row("Models", ", ".join(supertonic.AVAILABLE_MODELS))
+    table.add_row("Voices", ", ".join(DEFAULT_VOICES))
+    table.add_row("Languages", ", ".join(supertonic.AVAILABLE_LANGUAGES))
+    console.print(table)
+
+
+@app.command()
+def devices() -> None:
+    """List audio output devices."""
+    import sounddevice as sd
+
+    default_out = sd.default.device[1]
+    table = Table(title="Audio outputs", border_style="bright_black")
+    table.add_column("Default", justify="center", style="red bold")
+    table.add_column("Index", justify="right")
+    table.add_column("Device")
+    table.add_column("Sample Rate", justify="right")
+
+    for idx, dev in enumerate(sd.query_devices()):
+        if dev["max_output_channels"] > 0:
+            table.add_row("*" if idx == default_out else "", str(idx), dev["name"], f"{int(dev['default_samplerate'])} Hz")
+    console.print(table)
+
+
+@app.command()
+def update(
+    check_only: Annotated[bool, typer.Option("--check-only", help="Only check PyPI version")] = False,
+    model: Annotated[str, typer.Option(help="Model to verify or download")] = "supertonic-3",
+    voice: Annotated[str, typer.Option(help="Voice style to verify")] = "M1",
+) -> None:
+    """Check PyPI for newer Supertonic and warm the local model cache."""
+    import supertonic
+
+    local_ver = getattr(supertonic, "__version__", "unknown")
+    console.print(f"Installed supertonic: [bold]{local_ver}[/]")
+    try:
+        req = urllib.request.Request(
+            "https://pypi.org/pypi/supertonic/json", headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"}
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            latest = json.loads(resp.read().decode("utf-8")).get("info", {}).get("version", "unknown")
+        console.print(f"Latest on PyPI:       [bold]{latest}[/]")
+        if latest != local_ver:
+            console.print(
+                f"\n[yellow]Update available.[/] Refresh uv cache:\n  [bold]uv run --no-project --refresh {Path(__file__).name} doctor[/]"
+            )
+    except Exception as exc:
+        console.print(f"[yellow]PyPI check skipped:[/] {exc}")
+
+    if not check_only:
+        with console.status(f"[bold white]Verifying model '{model}'...[/]", spinner="dots"):
+            from supertonic import TTS
+
+            tts = TTS(model=model, auto_download=True)
+            _ = tts.get_voice_style(voice_name=voice)
+        console.print("[green]Model cache ready.[/]")
+
+
+if __name__ == "__main__":
+    raw = sys.argv[1:]
+    known = {"speak", "serve", "status", "stop", "autostart", "doctor", "update", "voices", "devices", "--help", "-h"}
+    if not raw or (raw[0] not in known and not raw[0].startswith("-")):
+        sys.argv = [sys.argv[0], "speak", *raw]
+    app()
