@@ -36,6 +36,26 @@
 
 ## Quick Start
 
+### 1. Install (shallow clone, zero project pollution)
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/CosmoVoxel/tonik/main/install.ps1 | iex
+```
+
+**Linux (sh):**
+```sh
+curl -fsSL https://raw.githubusercontent.com/CosmoVoxel/tonik/main/install.sh | sh
+```
+
+Or clone manually without history:
+```bash
+git clone --depth 1 --single-branch https://github.com/CosmoVoxel/tonik.git
+cd tonik
+```
+
+### 2. Run
+
 ```powershell
 # Speak text directly
 uv run --no-project tonik.py "Build finished. Three files updated."
@@ -46,7 +66,7 @@ uv run --no-project tonik.py "Build finished. Three files updated."
 # Start user-session daemon in background (recommended for MCP + desktop UI)
 powershell -ExecutionPolicy Bypass -File tonik.ps1 serve
 
-# Auto-start daemon on Windows login
+# Auto-start daemon on Windows/Linux login
 uv run --no-project tonik.py autostart install
 ```
 
