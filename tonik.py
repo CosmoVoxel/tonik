@@ -34,7 +34,7 @@ from ipc import SpeechRequest, query_remote_status, set_remote_volume, stop_remo
 from ui import run_daemon, show_or_enqueue  # noqa: E402
 
 APP_NAME = "tonik"
-APP_VERSION = "0.5.0-rc.3"
+APP_VERSION = "0.5.0-rc.4"
 DEFAULT_VOICES = ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"]
 
 

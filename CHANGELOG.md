@@ -2,6 +2,12 @@
 
 All notable changes to `tonik` are documented here.
 
+## [0.5.0-rc.4] - 2026-12-08
+
+### Added
+- ITU-R BS.1770-4 LUFS loudness normalization (`-16.0 LUFS`, `-1.0 dBFS` peak ceiling) via `pyloudnorm`.
+- Persistent volume control (`tonik volume show|up|down|set`) with live IPC updates to running `tonik serve` and `--volume` flag on `speak`.
+
 ## [0.5.0-rc.3] - 2026-12-08
 
 ### Changed
