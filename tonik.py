@@ -5,6 +5,7 @@
 #   "PySide6>=6.7.0",
 #   "sounddevice>=0.5.0",
 #   "numpy>=1.26.0",
+#   "pyloudnorm>=0.1.1",
 #   "typer>=0.15.0",
 #   "rich>=13.9.0",
 # ]
@@ -28,8 +29,8 @@ from rich.table import Table
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from audio import AudioPlayer, detect_language  # noqa: E402
-from ipc import SpeechRequest, query_remote_status, stop_remote_daemon  # noqa: E402
+from audio import AudioPlayer, detect_language, load_volume, save_volume  # noqa: E402
+from ipc import SpeechRequest, query_remote_status, set_remote_volume, stop_remote_daemon  # noqa: E402
 from ui import run_daemon, show_or_enqueue  # noqa: E402
 
 APP_NAME = "tonik"
@@ -89,7 +90,7 @@ def run_headless(req: SpeechRequest) -> int:
         if req.save:
             tts.save_audio(wav, req.save)
 
-    player = AudioPlayer(wav, int(tts.sample_rate), device=req.device)
+    player = AudioPlayer(wav, int(tts.sample_rate), device=req.device, volume=req.volume)
     player.start()
     try:
         while not player.is_finished:
@@ -111,6 +112,7 @@ def speak(
     model: Annotated[str, typer.Option(help="Supertonic model name")] = "supertonic-3",
     device: Annotated[Optional[int], typer.Option(help="Output audio device index")] = None,
     save: Annotated[Optional[str], typer.Option(help="Optional path to save WAV output")] = None,
+    volume: Annotated[Optional[int], typer.Option(help="Volume percent (0-150); uses saved setting if omitted")] = None,
     no_ui: Annotated[bool, typer.Option("--no-ui", help="Play audio without the popup UI")] = False,
 ) -> None:
     """Speak text aloud with the Windows bottom-pill UI (queues if daemon is running)."""
@@ -122,7 +124,15 @@ def speak(
         raise typer.Exit(code=2)
 
     req = SpeechRequest(
-        text=joined, voice=voice, lang=lang, speed=speed, steps=steps, model=model, device=device, save=save
+        text=joined,
+        voice=voice,
+        lang=lang,
+        speed=speed,
+        steps=steps,
+        model=model,
+        device=device,
+        save=save,
+        volume=None if volume is None else volume / 100.0,
     )
     code = run_headless(req) if no_ui else show_or_enqueue(req)
     raise typer.Exit(code=code)
@@ -221,6 +231,35 @@ def autostart(
     else:
         exists = target.exists()
         console.print(f"Autostart: [{'green' if exists else 'bright_black'}]{'enabled' if exists else 'disabled'}[/] ({target})")
+
+
+@app.command()
+def volume(
+    action: Annotated[str, typer.Argument(help="show | up | down | set")] = "show",
+    value: Annotated[Optional[int], typer.Argument(help="Step percent for up/down (default 10), or target for set (0-150)")] = None,
+) -> None:
+    """Get or adjust output volume (0-150%)."""
+    cur = load_volume()
+    if action == "show":
+        console.print(f"Volume: [bold]{round(cur * 100)}%[/]")
+        return
+
+    step = (10 if value is None else value) / 100.0
+    if action == "up":
+        new_vol = save_volume(cur + step)
+    elif action == "down":
+        new_vol = save_volume(cur - step)
+    elif action == "set" and value is not None:
+        new_vol = save_volume(value / 100.0)
+    else:
+        raise typer.BadParameter("Use: tonik volume [show | up [step] | down [step] | set <0-150>]")
+
+    from PySide6.QtWidgets import QApplication
+
+    _qt = QApplication.instance() or QApplication(sys.argv)
+    live = set_remote_volume(new_vol)
+    suffix = " [bright_black](applied live)[/]" if live else ""
+    console.print(f"Volume: [bold]{round(new_vol * 100)}%[/]{suffix}")
 
 
 @app.command()
@@ -340,7 +379,7 @@ def update(
 
 def main() -> None:
     raw = sys.argv[1:]
-    known = {"speak", "serve", "status", "stop", "autostart", "doctor", "update", "voices", "devices", "--help", "-h"}
+    known = {"speak", "serve", "status", "stop", "volume", "autostart", "doctor", "update", "voices", "devices", "--help", "-h"}
     if not raw or (raw[0] not in known and raw[0] not in {"--help", "-h"}):
         sys.argv = [sys.argv[0], "speak", *raw]
     app()

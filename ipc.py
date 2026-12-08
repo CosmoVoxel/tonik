@@ -21,6 +21,7 @@ class SpeechRequest:
     model: str = "supertonic-3"
     device: Optional[int] = None
     save: Optional[str] = None
+    volume: Optional[float] = None
 
 
 def _send_command(payload: dict, timeout_ms: int = 400, expect_reply: bool = False) -> Optional[dict]:
@@ -61,6 +62,11 @@ def stop_remote_daemon(timeout_ms: int = 400) -> bool:
     return _send_command({"op": "stop"}, timeout_ms=timeout_ms, expect_reply=True) is not None
 
 
+def set_remote_volume(volume: float, timeout_ms: int = 400) -> bool:
+    """Update live playback volume on a running tonik serve daemon."""
+    return _send_command({"op": "volume", "volume": volume}, timeout_ms=timeout_ms, expect_reply=True) is not None
+
+
 class SpeechQueueServer:
     """Receives speak/status/stop commands from secondary tonik invocations or MCP."""
 
@@ -69,10 +75,12 @@ class SpeechQueueServer:
         on_request: Callable[[SpeechRequest], None],
         on_status: Callable[[], dict],
         on_stop: Callable[[], None],
+        on_volume: Optional[Callable[[float], None]] = None,
     ) -> None:
         self._on_request = on_request
         self._on_status = on_status
         self._on_stop = on_stop
+        self._on_volume = on_volume
         self._server = QLocalServer()
         QLocalServer.removeServer(IPC_SERVER_NAME)
         self._server.listen(IPC_SERVER_NAME)
@@ -98,6 +106,10 @@ class SpeechQueueServer:
                 elif op == "stop":
                     self._write_reply(sock, {"ok": True})
                     self._on_stop()
+                elif op == "volume":
+                    if self._on_volume is not None and "volume" in data:
+                        self._on_volume(float(data["volume"]))
+                    self._write_reply(sock, {"ok": True})
                 else:
                     self._write_reply(sock, {"ok": True})
                     self._on_request(SpeechRequest(**data))

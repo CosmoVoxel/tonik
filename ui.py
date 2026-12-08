@@ -20,7 +20,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
-from audio import AudioPlayer, detect_language
+from audio import AudioPlayer, detect_language, load_volume
 from ipc import SpeechQueueServer, SpeechRequest, try_enqueue_remote
 from states import ErrorState, PausedState, PillState, SpeakingState, SynthesizingState
 
@@ -89,7 +89,7 @@ class TonikPill(QWidget):
         self._advancing = False
         self._exiting = False
 
-        self._server = SpeechQueueServer(self.enqueue, self.status_dict, self.shutdown)
+        self._server = SpeechQueueServer(self.enqueue, self.status_dict, self.shutdown, self._set_live_volume)
         self._tick = QTimer(self)
         self._tick.setInterval(30)
         self._tick.timeout.connect(self._on_tick)
@@ -108,6 +108,10 @@ class TonikPill(QWidget):
             self._start_next()
         else:
             self.update()
+
+    def _set_live_volume(self, volume: float) -> None:
+        if self._player is not None:
+            self._player.set_volume(volume)
 
     def _start_next(self) -> None:
         if not self._queue:
@@ -129,7 +133,7 @@ class TonikPill(QWidget):
             self._slide_in()
 
         self._worker = SynthWorker(req, self._tts_cache)
-        self._worker.ready.connect(lambda wav, sr: self._on_audio_ready(wav, sr, req.device))
+        self._worker.ready.connect(lambda wav, sr: self._on_audio_ready(wav, sr, req.device, req.volume))
         self._worker.failed.connect(self._on_synth_failed)
         self._worker.start()
 
@@ -203,11 +207,14 @@ class TonikPill(QWidget):
         self._anim_pos.start()
         self._anim_op.start()
 
-    def _on_audio_ready(self, wav: np.ndarray, sample_rate: int, device: Optional[int]) -> None:
+    def _on_audio_ready(
+        self, wav: np.ndarray, sample_rate: int, device: Optional[int], volume: Optional[float]
+    ) -> None:
         if not self._working or self._exiting:
             return
         try:
-            self._player = AudioPlayer(wav, sample_rate, device=device)
+            vol = load_volume() if volume is None else volume
+            self._player = AudioPlayer(wav, sample_rate, device=device, volume=vol)
             self._player.start()
             self._state = SpeakingState()
         except Exception as exc:
