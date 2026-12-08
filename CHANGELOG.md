@@ -2,6 +2,11 @@
 
 All notable changes to `tonik` are documented here.
 
+## [0.5.0-rc.5] - 2026-12-08
+
+### Fixed
+- Use `pythonw.exe` and `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` (without `DETACHED_PROCESS`) so `tonik serve` spawns silently with zero console window on Windows.
+
 ## [0.5.0-rc.4] - 2026-12-08
 
 ### Added

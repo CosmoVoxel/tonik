@@ -34,7 +34,7 @@ from ipc import SpeechRequest, query_remote_status, set_remote_volume, stop_remo
 from ui import run_daemon, show_or_enqueue  # noqa: E402
 
 APP_NAME = "tonik"
-APP_VERSION = "0.5.0-rc.4"
+APP_VERSION = "0.5.0-rc.5"
 DEFAULT_VOICES = ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"]
 
 
@@ -139,8 +139,15 @@ def speak(
 
 
 def _spawn_detached_serve(warm: bool, model: str, voice: str) -> None:
-    """Spawn tonik serve in the background without locking the caller's terminal."""
-    base = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, str(Path(__file__).resolve())]
+    """Spawn tonik serve silently in the background with no console window."""
+    if getattr(sys, "frozen", False):
+        base = [sys.executable]
+    else:
+        py = Path(sys.executable)
+        pyw = py.with_name("pythonw.exe") if sys.platform == "win32" else py
+        exe = str(pyw if pyw.exists() else py)
+        base = [exe, str(Path(__file__).resolve())]
+
     cmd = [*base, "serve", "--foreground", "--model", model, "--voice", voice]
     if warm:
         cmd.append("--warm")
@@ -152,9 +159,8 @@ def _spawn_detached_serve(warm: bool, model: str, voice: str) -> None:
         "close_fds": True,
     }
     if sys.platform == "win32":
-        kwargs["creationflags"] = (
-            subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-        )
+        # Never combine DETACHED_PROCESS with CREATE_NO_WINDOW; pythonw.exe + CREATE_NO_WINDOW avoids any console.
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
     subprocess.Popen(cmd, **kwargs)
