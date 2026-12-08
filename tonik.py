@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -29,12 +30,13 @@ from rich.table import Table
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from audio import AudioPlayer, detect_language, load_volume, save_volume  # noqa: E402
+from audio import AudioPlayer, _config_path, detect_language, load_volume, save_volume  # noqa: E402
 from ipc import SpeechRequest, query_remote_status, set_remote_volume, stop_remote_daemon  # noqa: E402
 from ui import run_daemon, show_or_enqueue  # noqa: E402
 
 APP_NAME = "tonik"
-APP_VERSION = "0.5.0-rc.5"
+APP_VERSION = "0.5.0-rc.6"
+REPO_SLUG = "CosmoVoxel/tonik"
 DEFAULT_VOICES = ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"]
 
 
@@ -383,9 +385,152 @@ def update(
         console.print("[green]Model cache ready.[/]")
 
 
+def _latest_github_release(include_prerelease: bool = True) -> dict:
+    url = (
+        f"https://api.github.com/repos/{REPO_SLUG}/releases?per_page=1"
+        if include_prerelease
+        else f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if isinstance(data, list):
+        if not data:
+            raise RuntimeError("No GitHub releases found.")
+        return data[0]
+    return data
+
+
+def _upgrade_frozen(release: dict) -> None:
+    asset_name = "tonik-windows-amd64.exe" if sys.platform == "win32" else "tonik-linux-amd64"
+    url = next((a["browser_download_url"] for a in release.get("assets", []) if a["name"] == asset_name), None)
+    if not url:
+        raise RuntimeError(f"Release asset '{asset_name}' not found.")
+
+    exe = Path(sys.executable).resolve()
+    tmp = exe.with_suffix(".new")
+    old = exe.with_suffix(".old")
+    old.unlink(missing_ok=True)
+    urllib.request.urlretrieve(url, tmp)
+    if sys.platform != "win32":
+        tmp.chmod(0o755)
+        os.replace(tmp, exe)
+    else:
+        exe.rename(old)
+        tmp.rename(exe)
+
+
+@app.command()
+def upgrade(
+    stable_only: Annotated[bool, typer.Option("--stable", help="Ignore pre-releases")] = False,
+    restart: Annotated[bool, typer.Option("--restart/--no-restart", help="Restart daemon if it was running")] = True,
+) -> None:
+    """Stop tonik, fetch the latest GitHub release, and reinstall cleanly."""
+    from PySide6.QtWidgets import QApplication
+
+    _qt = QApplication.instance() or QApplication(sys.argv)
+    was_running = query_remote_status().get("state") != "off"
+    if was_running:
+        stop_remote_daemon()
+        console.print("[bright_black]Stopped running daemon.[/]")
+
+    with console.status("[bold white]Checking latest GitHub release...[/]", spinner="dots"):
+        rel = _latest_github_release(include_prerelease=not stable_only)
+    tag = rel["tag_name"]
+    console.print(f"Target release: [bold]{tag}[/] (current: {APP_VERSION})")
+
+    if getattr(sys, "frozen", False):
+        with console.status(f"[bold white]Downloading {tag} binary...[/]", spinner="dots"):
+            _upgrade_frozen(rel)
+    else:
+        cmd = ["uv", "tool", "install", "--force", f"git+https://github.com/{REPO_SLUG}.git@{tag}"]
+        if sys.platform == "win32" and "uv\\tools\\tonik" in sys.executable.lower():
+            # Release running tonik.exe lock before uv replaces Scripts/tonik.exe.
+            restart_part = " && tonik serve" if (was_running and restart) else ""
+            shell_cmd = f'ping 127.0.0.1 -n 2 > nul && uv tool install --force "git+https://github.com/{REPO_SLUG}.git@{tag}"{restart_part}'
+            subprocess.Popen(["cmd", "/c", shell_cmd], creationflags=subprocess.CREATE_NO_WINDOW)
+            console.print(f"[green]Scheduled upgrade to {tag}.[/]")
+            return
+        res = subprocess.run(cmd, check=False)
+        if res.returncode != 0:
+            raise typer.Exit(code=res.returncode)
+
+    console.print(f"[green]Upgraded to {tag}.[/]")
+    if was_running and restart:
+        _spawn_detached_serve(warm=False, model="supertonic-3", voice="M1")
+        console.print("[green]Daemon restarted.[/]")
+
+
+@app.command()
+def uninstall(
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip confirmation prompt")] = False,
+) -> None:
+    """Stop daemon and remove autostart, config, and installed tonik tool."""
+    if not yes:
+        typer.confirm("Uninstall tonik (stops daemon and removes autostart/config/tool)?", abort=True)
+
+    from PySide6.QtWidgets import QApplication
+
+    _qt = QApplication.instance() or QApplication(sys.argv)
+    if stop_remote_daemon():
+        console.print("[green]Stopped running daemon.[/]")
+
+    try:
+        startup_file, _ = _autostart_target()
+        if startup_file.exists():
+            startup_file.unlink()
+            console.print(f"[green]Removed autostart:[/] {startup_file}")
+    except Exception:
+        pass
+
+    cfg_dir = _config_path().parent
+    if cfg_dir.exists():
+        shutil.rmtree(cfg_dir, ignore_errors=True)
+        console.print(f"[green]Removed config:[/] {cfg_dir}")
+
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).resolve()
+        if sys.platform == "win32":
+            subprocess.Popen(
+                ["cmd", "/c", "ping", "127.0.0.1", "-n", "2", ">", "nul", "&", "del", "/f", "/q", str(exe)],
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        else:
+            exe.unlink(missing_ok=True)
+        console.print(f"[green]Scheduled binary removal:[/] {exe}")
+    else:
+        if sys.platform == "win32" and "uv\\tools\\tonik" in sys.executable.lower():
+            subprocess.Popen(
+                ["cmd", "/c", f"ping 127.0.0.1 -n 2 > nul && uv tool uninstall {APP_NAME}"],
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            console.print("[green]Scheduled uv tool 'tonik' removal.[/]")
+            return
+        res = subprocess.run(["uv", "tool", "uninstall", APP_NAME], check=False)
+        if res.returncode == 0:
+            console.print("[green]Uninstalled uv tool 'tonik'.[/]")
+        else:
+            console.print("[yellow]uv tool 'tonik' not installed (nothing else to remove).[/]")
+
+
 def main() -> None:
     raw = sys.argv[1:]
-    known = {"speak", "serve", "status", "stop", "volume", "autostart", "doctor", "update", "voices", "devices", "--help", "-h"}
+    known = {
+        "speak",
+        "serve",
+        "status",
+        "stop",
+        "volume",
+        "autostart",
+        "doctor",
+        "update",
+        "upgrade",
+        "uninstall",
+        "voices",
+        "devices",
+        "--help",
+        "-h",
+    }
     if not raw or (raw[0] not in known and raw[0] not in {"--help", "-h"}):
         sys.argv = [sys.argv[0], "speak", *raw]
     app()

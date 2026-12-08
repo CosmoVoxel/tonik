@@ -2,6 +2,12 @@
 
 All notable changes to `tonik` are documented here.
 
+## [0.5.0-rc.6] - 2026-12-08
+
+### Added
+- `tonik upgrade`: stops running daemon, fetches latest GitHub release (`uv tool install` or binary self-replace), and restarts daemon.
+- `tonik uninstall`: stops daemon and removes autostart, config directory, and `tonik` tool/binary.
+
 ## [0.5.0-rc.5] - 2026-12-08
 
 ### Fixed
