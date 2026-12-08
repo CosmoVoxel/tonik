@@ -2,6 +2,12 @@
 
 All notable changes to `tonik` are documented here.
 
+## [0.5.0-rc.3] - 2026-12-08
+
+### Changed
+- `tonik serve` now detaches from the terminal by default on Windows and Linux (use `--foreground` / `-f` to stay attached).
+- Fixed shorthand CLI flags before text (e.g. `tonik --no-ui "text"`).
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.request
@@ -32,7 +33,7 @@ from ipc import SpeechRequest, query_remote_status, stop_remote_daemon  # noqa: 
 from ui import run_daemon, show_or_enqueue  # noqa: E402
 
 APP_NAME = "tonik"
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.5.0-rc.3"
 DEFAULT_VOICES = ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"]
 
 
@@ -40,9 +41,9 @@ def _autostart_target(warm: bool = False) -> tuple[Path, str]:
     """Return (startup_file_path, file_content) for Windows or Linux XDG."""
     warm_flag = " --warm" if warm else ""
     if getattr(sys, "frozen", False):
-        launch = f'"{sys.executable}" serve{warm_flag}'
+        launch = f'"{sys.executable}" serve --foreground{warm_flag}'
     else:
-        launch = f'uv run --no-project "{Path(__file__).resolve()}" serve{warm_flag}'
+        launch = f'uv run --no-project "{Path(__file__).resolve()}" serve --foreground{warm_flag}'
 
     if sys.platform == "win32":
         path = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup/tonik-serve.vbs"
@@ -127,14 +128,53 @@ def speak(
     raise typer.Exit(code=code)
 
 
+def _spawn_detached_serve(warm: bool, model: str, voice: str) -> None:
+    """Spawn tonik serve in the background without locking the caller's terminal."""
+    base = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, str(Path(__file__).resolve())]
+    cmd = [*base, "serve", "--foreground", "--model", model, "--voice", voice]
+    if warm:
+        cmd.append("--warm")
+
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (
+            subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        )
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)
+
+
 @app.command()
 def serve(
     warm: Annotated[bool, typer.Option("--warm", help="Preload Supertonic model at startup")] = False,
     model: Annotated[str, typer.Option(help="Model to preload when --warm is set")] = "supertonic-3",
     voice: Annotated[str, typer.Option(help="Voice style to preload when --warm is set")] = "M1",
+    foreground: Annotated[bool, typer.Option("--foreground", "-f", help="Run attached in the foreground")] = False,
 ) -> None:
-    """Run tonik as a low-overhead user-session daemon (off -> idle -> working)."""
-    raise typer.Exit(code=run_daemon(warm=warm, model=model, voice=voice))
+    """Run tonik as a low-overhead user-session daemon (detaches by default)."""
+    if foreground:
+        raise typer.Exit(code=run_daemon(warm=warm, model=model, voice=voice))
+
+    from PySide6.QtWidgets import QApplication
+
+    _qt = QApplication.instance() or QApplication(sys.argv)
+    if query_remote_status().get("state") != "off":
+        console.print("[yellow]Daemon already running.[/]")
+        return
+
+    _spawn_detached_serve(warm=warm, model=model, voice=voice)
+    for _ in range(30):
+        if query_remote_status(timeout_ms=150).get("state") != "off":
+            console.print("[green]Daemon started (detached).[/]")
+            return
+        time.sleep(0.1)
+    console.print("[green]Daemon launched in background.[/]")
 
 
 @app.command()
@@ -301,7 +341,7 @@ def update(
 def main() -> None:
     raw = sys.argv[1:]
     known = {"speak", "serve", "status", "stop", "autostart", "doctor", "update", "voices", "devices", "--help", "-h"}
-    if not raw or (raw[0] not in known and not raw[0].startswith("-")):
+    if not raw or (raw[0] not in known and raw[0] not in {"--help", "-h"}):
         sys.argv = [sys.argv[0], "speak", *raw]
     app()
 
