@@ -21,11 +21,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ipc import SpeechRequest, query_remote_status, try_enqueue_remote  # noqa: E402
 
 MCP_INSTRUCTIONS = """
-Use tonik to give short spoken progress or completion reports on Windows.
-Before calling `speak`:
-1. Compress your long response or task summary into 1 to 3 short spoken sentences (15-40 words).
-2. Humanize the text: lead with what changed or finished, cut AI staging ("not X but Y", closers, filler, buzzwords), and strip markdown, backticks, file paths, underscores, and URLs. Write numbers as spoken words.
-3. Call `status` first if unsure whether the user's desktop daemon is `idle`/`working` or `off`. If `off`, fall back to `uv run --no-project tonik/tonik.py --no-ui` or a terse caveman text reply.
+Use tonik to give short spoken reports and play audio files on Windows/Linux.
+- `speak(text, voice, lang, speed)`: Compress your summary into 1-3 short spoken sentences (15-40 words), humanize it (outcome first, no AI staging/filler, no markdown/paths/underscores/URLs, numbers as spoken words), and use only `en`, `pl`, or `ru`.
+- `play(path, volume)`: Queue any local audio file (WAV, FLAC, OGG, etc.) onto the same FIFO pill queue.
+- Chaining: You can call `speak` and `play` back-to-back multiple times; tonik queues and plays them sequentially.
+- `status()`: Check if the desktop daemon is `idle`/`working` or `off`. If `off`, fall back to `uv run --no-project tonik/tonik.py speak --no-ui` or a terse caveman text reply.
 """.strip()
 
 mcp = FastMCP("tonik", instructions=MCP_INSTRUCTIONS)
@@ -44,6 +44,20 @@ def speak(
     Pass 1-3 plain spoken sentences (15-40 words) with no markdown, paths, or AI filler.
     """
     req = SpeechRequest(text=text, voice=voice, lang=lang, speed=speed)
+    queued = try_enqueue_remote(req)
+    return {"queued": queued, "daemon": query_remote_status()}
+
+
+@mcp.tool()
+def play(
+    path: str,
+    volume: Optional[int] = None,
+) -> dict:
+    """Queue and play a local audio file (WAV, FLAC, OGG, etc.) on the tonik desktop daemon."""
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_file():
+        return {"queued": False, "error": f"File not found: {resolved}"}
+    req = SpeechRequest(audio_path=str(resolved), volume=None if volume is None else volume / 100.0)
     queued = try_enqueue_remote(req)
     return {"queued": queued, "daemon": query_remote_status()}
 

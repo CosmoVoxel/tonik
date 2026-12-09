@@ -35,7 +35,7 @@ from ipc import SpeechRequest, query_remote_status, set_remote_volume, stop_remo
 from ui import run_daemon, show_or_enqueue  # noqa: E402
 
 APP_NAME = "tonik"
-APP_VERSION = "0.5.0-rc.6"
+APP_VERSION = "0.5.0-rc.7"
 REPO_SLUG = "CosmoVoxel/tonik"
 DEFAULT_VOICES = ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"]
 
@@ -77,22 +77,29 @@ console = Console()
 
 
 def run_headless(req: SpeechRequest) -> int:
-    from supertonic import TTS
+    if req.audio_path:
+        import soundfile as sf
 
-    with console.status("[bold white]Synthesizing audio...[/]", spinner="dots"):
-        tts = TTS(model=req.model, auto_download=True)
-        style = tts.get_voice_style(voice_name=req.voice)
-        wav, _ = tts.synthesize(
-            text=req.text,
-            voice_style=style,
-            total_steps=req.steps,
-            speed=req.speed,
-            lang=req.lang or detect_language(req.text),
-        )
-        if req.save:
-            tts.save_audio(wav, req.save)
+        wav, sr = sf.read(req.audio_path, dtype="float32", always_2d=False)
+        if getattr(wav, "ndim", 1) > 1:
+            wav = wav.mean(axis=1)
+        player = AudioPlayer(wav, int(sr), device=req.device, volume=req.volume)
+    else:
+        from supertonic import TTS
 
-    player = AudioPlayer(wav, int(tts.sample_rate), device=req.device, volume=req.volume)
+        with console.status("[bold white]Synthesizing audio...[/]", spinner="dots"):
+            tts = TTS(model=req.model, auto_download=True)
+            style = tts.get_voice_style(voice_name=req.voice)
+            wav, _ = tts.synthesize(
+                text=req.text,
+                voice_style=style,
+                total_steps=req.steps,
+                speed=req.speed,
+                lang=req.lang or detect_language(req.text),
+            )
+            if req.save:
+                tts.save_audio(wav, req.save)
+        player = AudioPlayer(wav, int(tts.sample_rate), device=req.device, volume=req.volume)
     player.start()
     try:
         while not player.is_finished:
@@ -134,6 +141,28 @@ def speak(
         model=model,
         device=device,
         save=save,
+        volume=None if volume is None else volume / 100.0,
+    )
+    code = run_headless(req) if no_ui else show_or_enqueue(req)
+    raise typer.Exit(code=code)
+
+
+@app.command()
+def play(
+    path: Annotated[Path, typer.Argument(help="Audio file path (WAV, FLAC, OGG, etc.)")],
+    device: Annotated[Optional[int], typer.Option(help="Output audio device index")] = None,
+    volume: Annotated[Optional[int], typer.Option(help="Volume percent (0-150); uses saved setting if omitted")] = None,
+    no_ui: Annotated[bool, typer.Option("--no-ui", help="Play audio without the popup UI")] = False,
+) -> None:
+    """Queue and play an audio file with the bottom-pill UI."""
+    resolved = path.expanduser().resolve()
+    if not resolved.is_file():
+        console.print(f"[red]File not found:[/] {resolved}")
+        raise typer.Exit(code=2)
+
+    req = SpeechRequest(
+        audio_path=str(resolved),
+        device=device,
         volume=None if volume is None else volume / 100.0,
     )
     code = run_headless(req) if no_ui else show_or_enqueue(req)
@@ -517,6 +546,7 @@ def main() -> None:
     raw = sys.argv[1:]
     known = {
         "speak",
+        "play",
         "serve",
         "status",
         "stop",

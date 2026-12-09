@@ -2,6 +2,12 @@
 
 All notable changes to `tonik` are documented here.
 
+## [0.5.0-rc.7] - 2026-12-09
+
+### Added
+- `tonik play <path>` CLI command and `play(path, volume)` FastMCP tool to queue and play local audio files (`WAV`, `FLAC`, `OGG`, etc.) in the same FIFO pill queue.
+- Updated `MCP_INSTRUCTIONS` with `play` and sequential `speak` + `play` chaining.
+
 ## [0.5.0-rc.6] - 2026-12-08
 
 ### Added

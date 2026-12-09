@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from collections import deque
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -38,6 +39,15 @@ class SynthWorker(QThread):
 
     def run(self) -> None:
         try:
+            if self._req.audio_path:
+                import soundfile as sf
+
+                wav, sr = sf.read(self._req.audio_path, dtype="float32", always_2d=False)
+                if getattr(wav, "ndim", 1) > 1:
+                    wav = wav.mean(axis=1)
+                self.ready.emit(wav, int(sr))
+                return
+
             from supertonic import TTS
 
             tts = self._tts_cache.get(self._req.model)
@@ -120,7 +130,7 @@ class TonikPill(QWidget):
 
         req = self._queue.popleft()
         self._advancing = False
-        self._snippet = " ".join(req.text.split())
+        self._snippet = Path(req.audio_path).name if req.audio_path else " ".join(req.text.split())
         self._state = SynthesizingState()
 
         if self._player is not None:

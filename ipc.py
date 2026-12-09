@@ -13,7 +13,9 @@ IPC_SERVER_NAME = "tonik-tts-queue-v1"
 
 @dataclass(frozen=True)
 class SpeechRequest:
-    text: str
+    text: str = ""
+    audio_path: Optional[str] = None
+    voice: str = "M1"
     voice: str = "M1"
     lang: Optional[str] = None
     speed: float = 1.05
