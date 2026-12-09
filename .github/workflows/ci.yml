@@ -89,7 +89,7 @@ jobs:
           uv run --no-project --with "mcp>=1.0.0,<2" --with PySide6 --python 3.13 python -c "
           import mcp_server
           names = [t.name for t in mcp_server.mcp._tool_manager.list_tools()]
-          assert names == ['speak', 'status'], names
+          assert names == ['speak', 'play', 'status'], names
           "
 
       - name: Linux daemon & autostart lifecycle check
