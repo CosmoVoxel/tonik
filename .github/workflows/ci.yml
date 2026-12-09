@@ -7,6 +7,17 @@ on:
     branches: [main]
 
 jobs:
+  secret-scan:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/gitleaks/gitleaks:latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scan repo & history for leaked secrets
+        run: gitleaks detect --source . --verbose
+
   test:
     strategy:
       fail-fast: false
