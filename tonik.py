@@ -35,7 +35,7 @@ from ipc import SpeechRequest, query_remote_status, set_remote_volume, stop_remo
 from ui import run_daemon, show_or_enqueue  # noqa: E402
 
 APP_NAME = "tonik"
-APP_VERSION = "0.5.0-rc.7"
+APP_VERSION = "0.5.0-rc.8"
 REPO_SLUG = "CosmoVoxel/tonik"
 DEFAULT_VOICES = ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"]
 
@@ -55,12 +55,14 @@ def _autostart_target(warm: bool = False) -> tuple[Path, str]:
     if sys.platform.startswith("linux"):
         cfg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
         path = cfg / "autostart" / "tonik-serve.desktop"
+        icon_line = f"Icon={Path(__file__).resolve().parent / 'assets' / 'icon.png'}\n"
         content = (
             "[Desktop Entry]\n"
             "Type=Application\n"
             "Name=tonik\n"
             "Comment=Minimal Supertonic TTS daemon\n"
             f"Exec={launch}\n"
+            f"{icon_line}"
             "Terminal=false\n"
             "X-GNOME-Autostart-enabled=true\n"
         )
@@ -381,37 +383,50 @@ def devices() -> None:
 
 
 @app.command()
-def update(
-    check_only: Annotated[bool, typer.Option("--check-only", help="Only check PyPI version")] = False,
-    model: Annotated[str, typer.Option(help="Model to verify or download")] = "supertonic-3",
-    voice: Annotated[str, typer.Option(help="Voice style to verify")] = "M1",
+def version() -> None:
+    """Show installed tonik version."""
+    console.print(f"{APP_NAME} [bold]{APP_VERSION}[/]")
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        console.print(f"{APP_NAME} [bold]{APP_VERSION}[/]")
+        raise typer.Exit()
+
+
+@app.callback()
+def _root_options(
+    _version: Annotated[
+        bool,
+        typer.Option("--version", "-v", callback=_version_callback, is_eager=True, help="Show version and exit."),
+    ] = False,
 ) -> None:
-    """Check PyPI for newer Supertonic and warm the local model cache."""
-    import supertonic
+    """Minimal Windows/Linux bottom-pill TTS player powered by Supertonic."""
 
-    local_ver = getattr(supertonic, "__version__", "unknown")
-    console.print(f"Installed supertonic: [bold]{local_ver}[/]")
-    try:
-        req = urllib.request.Request(
-            "https://pypi.org/pypi/supertonic/json", headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"}
-        )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            latest = json.loads(resp.read().decode("utf-8")).get("info", {}).get("version", "unknown")
-        console.print(f"Latest on PyPI:       [bold]{latest}[/]")
-        if latest != local_ver:
-            console.print(
-                f"\n[yellow]Update available.[/] Refresh uv cache:\n  [bold]uv run --no-project --refresh {Path(__file__).name} doctor[/]"
-            )
-    except Exception as exc:
-        console.print(f"[yellow]PyPI check skipped:[/] {exc}")
 
-    if not check_only:
+@app.command()
+def update(
+    stable_only: Annotated[bool, typer.Option("--stable", help="Ignore pre-releases")] = False,
+    restart: Annotated[bool, typer.Option("--restart/--no-restart", help="Restart daemon if it was running")] = True,
+    models: Annotated[bool, typer.Option("--models", help="Only check Supertonic PyPI version and warm model cache")] = False,
+    model: Annotated[str, typer.Option(help="Model to verify when --models is set")] = "supertonic-3",
+    voice: Annotated[str, typer.Option(help="Voice style when --models is set")] = "M1",
+) -> None:
+    """Stop tonik, fetch the latest GitHub release, and reinstall cleanly."""
+    if models:
+        import supertonic
+
+        local_ver = getattr(supertonic, "__version__", "unknown")
+        console.print(f"Installed supertonic: [bold]{local_ver}[/]")
         with console.status(f"[bold white]Verifying model '{model}'...[/]", spinner="dots"):
             from supertonic import TTS
 
             tts = TTS(model=model, auto_download=True)
             _ = tts.get_voice_style(voice_name=voice)
         console.print("[green]Model cache ready.[/]")
+        return
+
+    upgrade(stable_only=stable_only, restart=restart)
 
 
 def _latest_github_release(include_prerelease: bool = True) -> dict:
@@ -553,6 +568,7 @@ def main() -> None:
         "volume",
         "autostart",
         "doctor",
+        "version",
         "update",
         "upgrade",
         "uninstall",
@@ -560,8 +576,10 @@ def main() -> None:
         "devices",
         "--help",
         "-h",
+        "--version",
+        "-v",
     }
-    if not raw or (raw[0] not in known and raw[0] not in {"--help", "-h"}):
+    if not raw or (raw[0] not in known and raw[0] not in {"--help", "-h", "--version", "-v"}):
         sys.argv = [sys.argv[0], "speak", *raw]
     app()
 

@@ -64,11 +64,15 @@ jobs:
           uv pip install --python .build-venv -e . pyinstaller
           if [ -f .build-venv/Scripts/pyinstaller.exe ]; then
             PYI=.build-venv/Scripts/pyinstaller.exe
+            ICON_FLAG="--icon assets/icon.ico"
+            DATA_FLAG="--add-data assets;assets"
           else
             PYI=.build-venv/bin/pyinstaller
+            ICON_FLAG="--icon assets/icon.png"
+            DATA_FLAG="--add-data assets:assets"
           fi
-          "$PYI" --onefile --noconfirm --paths . --name tonik-${{ matrix.target }} tonik.py
-          "$PYI" --onefile --noconfirm --paths . --name tonik-mcp-${{ matrix.target }} \
+          "$PYI" --onefile --noconfirm --paths . $ICON_FLAG $DATA_FLAG --name tonik-${{ matrix.target }} tonik.py
+          "$PYI" --onefile --noconfirm --paths . $ICON_FLAG --name tonik-mcp-${{ matrix.target }} \
             --exclude-module supertonic --exclude-module onnxruntime --exclude-module numpy \
             --exclude-module sounddevice --exclude-module PySide6.QtWidgets --exclude-module PySide6.QtGui \
             mcp_server.py

@@ -108,15 +108,18 @@ stateDiagram-v2
 <summary>All CLI commands &amp; MCP configuration</summary>
 
 ```powershell
-uv run --no-project tonik.py serve --warm      # Foreground daemon with preloaded model
-uv run --no-project tonik.py status            # Check state: off | idle | working
-uv run --no-project tonik.py stop              # Stop running daemon
-uv run --no-project tonik.py autostart status  # Check Windows Startup entry
+uv run --no-project tonik.py play path/to/audio.wav # Queue & play an audio file
+uv run --no-project tonik.py volume up             # Adjust volume (show | up | down | set)
+uv run --no-project tonik.py serve --warm          # Foreground daemon with preloaded model
+uv run --no-project tonik.py status                # Check state: off | idle | working
+uv run --no-project tonik.py stop                  # Stop running daemon
+uv run --no-project tonik.py autostart status      # Check Windows/Linux Startup entry
 uv run --no-project tonik.py doctor --test-audio
+uv run --no-project tonik.py version               # Show installed version (--version / -v)
+uv run --no-project tonik.py update                # Self-update tonik from latest GitHub release
+uv run --no-project tonik.py uninstall             # Remove daemon, autostart, config, and tool
 uv run --no-project tonik.py voices
 uv run --no-project tonik.py devices
-uv run --no-project tonik.py update
-uv run --no-project --refresh tonik.py doctor
 ```
 
 Add to `~/.gemini/config/mcp_config.json` (using `tonik-mcp` from Option 1/2, or `uv run`):

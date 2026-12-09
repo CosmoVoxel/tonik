@@ -2,6 +2,13 @@
 
 All notable changes to `tonik` are documented here.
 
+## [0.5.0-rc.8] - 2026-12-09
+
+### Added
+- `tonik version` (`--version` / `-v`) command and unified `tonik update` self-updater (`--models` for Supertonic cache).
+- App icon (`assets/icon.png` / `assets/icon.ico`) wired into Qt, Linux XDG `.desktop`, and PyInstaller releases.
+- Containerized `gitleaks` secret-scan job in CI and standard `.pre-commit-config.yaml` (`gitleaks` + `detect-secrets`).
+
 ## [0.5.0-rc.7] - 2026-12-09
 
 ### Added

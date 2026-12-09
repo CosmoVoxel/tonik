@@ -18,7 +18,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
 from audio import AudioPlayer, detect_language, load_volume
@@ -70,6 +70,12 @@ class SynthWorker(QThread):
             self.failed.emit(str(exc))
 
 
+def _icon_path() -> Optional[Path]:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    p = base / "assets" / "icon.png"
+    return p if p.is_file() else None
+
+
 class TonikPill(QWidget):
     """Frameless bottom-center black/red/white audio pill with FIFO queue."""
 
@@ -83,6 +89,8 @@ class TonikPill(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFixedSize(420, 58)
         self.setMouseTracking(True)
+        if icon := _icon_path():
+            self.setWindowIcon(QIcon(str(icon)))
 
         self._daemon = daemon
         self._tts_cache: dict = {}
@@ -364,6 +372,8 @@ class TonikPill(QWidget):
 def show_or_enqueue(req: SpeechRequest) -> int:
     """Enqueue onto a running TonikPill if present, otherwise start one."""
     qt_app = QApplication.instance() or QApplication(sys.argv)
+    if icon := _icon_path():
+        qt_app.setWindowIcon(QIcon(str(icon)))
     if try_enqueue_remote(req):
         return 0
     _pill = TonikPill(initial=req, daemon=False)
@@ -373,6 +383,8 @@ def show_or_enqueue(req: SpeechRequest) -> int:
 def run_daemon(warm: bool = False, model: str = "supertonic-3", voice: str = "M1") -> int:
     """Run tonik in idle/working daemon mode on the current desktop."""
     qt_app = QApplication.instance() or QApplication(sys.argv)
+    if icon := _icon_path():
+        qt_app.setWindowIcon(QIcon(str(icon)))
     qt_app.setQuitOnLastWindowClosed(False)
     pill = TonikPill(initial=None, daemon=True)
     if warm:
