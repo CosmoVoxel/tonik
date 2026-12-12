@@ -7,7 +7,7 @@ Use `tonik` to deliver short spoken reports on Windows after finishing a substan
 1. **MCP server (preferred)**: Call `status()` on the `tonik` MCP server. If it is available and returns `idle` or `working`, compress and humanize your summary and call `speak(text=...)`.
 2. **CLI fallback (`--no-ui`)**: If the MCP server is unavailable or `status()` returns `off`, run:
    ```powershell
-   uv run --no-project tonik/tonik.py --no-ui "Fixed the token refresh race condition. All fourteen auth tests pass now."
+   uv run --no-project tonik.py --no-ui "Fixed the token refresh race condition. All fourteen auth tests pass now."
    ```
 3. **Text fallback (`caveman`)**: If audio fails or is unavailable, keep the written reply terse using `caveman` (`.agents/skills/caveman/SKILL.md`).
 
@@ -39,10 +39,12 @@ Raw AI draft (do not pass):
 Humanized spoken report (pass this):
 > Fixed the token refresh race condition and updated the auth tests. All fourteen cases pass now.
 
+Run the source commands from the repository root. Exclude local paths and speech content from shared reports.
+
 ## Diagnostics
 
 ```powershell
-uv run --no-project tonik/tonik.py doctor
-uv run --no-project tonik/tonik.py status
-uv run --no-project tonik/tonik.py autostart install
+uv run --no-project tonik.py doctor
+uv run --no-project tonik.py status
+uv run --no-project tonik.py autostart install
 ```

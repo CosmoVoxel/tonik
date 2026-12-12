@@ -1,6 +1,10 @@
 # /// script
 # requires-python = ">=3.11,<3.15"
 # dependencies = [
+#   "loguru>=0.7.3",
+#   "platformdirs>=4",
+#   "packaging>=24",
+#   "soundfile>=0.12",
 #   "supertonic>=1.3.1",
 #   "PySide6>=6.7.0",
 #   "sounddevice>=0.5.0",
@@ -16,9 +20,9 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -30,12 +34,19 @@ from rich.table import Table
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from audio import AudioPlayer, _config_path, detect_language, load_volume, save_volume  # noqa: E402
-from ipc import SpeechRequest, query_remote_status, set_remote_volume, stop_remote_daemon  # noqa: E402
+from audio import AudioPlayer, _config_path, load_volume, prepare_audio, save_volume  # noqa: E402
+from ipc import (  # noqa: E402
+    DeliveryError,
+    SpeechRequest,
+    query_remote_status,
+    set_remote_volume,
+    stop_remote_daemon,
+)
+from tonik_log import VERSION as APP_VERSION
+from tonik_log import configure, event, location
 from ui import run_daemon, show_or_enqueue  # noqa: E402
 
 APP_NAME = "tonik"
-APP_VERSION = "0.5.0-rc.8"
 REPO_SLUG = "CosmoVoxel/tonik"
 DEFAULT_VOICES = ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"]
 
@@ -48,9 +59,15 @@ def _autostart_target(warm: bool = False) -> tuple[Path, str]:
     else:
         launch = f'uv run --no-project "{Path(__file__).resolve()}" serve --foreground{warm_flag}'
 
+    if not getattr(sys, "frozen", False) and not (Path(__file__).parent / ".git").exists():
+        launch = f'"{sys.executable}" "{Path(__file__).resolve()}" serve --foreground{warm_flag}'
+
     if sys.platform == "win32":
-        path = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup/tonik-serve.vbs"
-        content = f'CreateObject("WScript.Shell").Run "{launch.replace(chr(34), chr(34)*2)}", 0, False\n'
+        path = (
+            Path(os.environ.get("APPDATA", ""))
+            / "Microsoft/Windows/Start Menu/Programs/Startup/tonik-serve.vbs"
+        )
+        content = f'CreateObject("WScript.Shell").Run "{launch.replace(chr(34), chr(34) * 2)}", 0, False\n'
         return path, content
     if sys.platform.startswith("linux"):
         cfg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
@@ -69,9 +86,10 @@ def _autostart_target(warm: bool = False) -> tuple[Path, str]:
         return path, content
     raise typer.BadParameter(f"Autostart not supported on {sys.platform}")
 
+
 app = typer.Typer(
     name=APP_NAME,
-    help="Minimal Windows bottom-pill TTS player powered by Supertonic.",
+    help="Minimal Windows/Linux bottom-pill TTS player powered by Supertonic.",
     add_completion=False,
     rich_markup_mode="rich",
 )
@@ -79,38 +97,28 @@ console = Console()
 
 
 def run_headless(req: SpeechRequest) -> int:
-    if req.audio_path:
-        import soundfile as sf
-
-        wav, sr = sf.read(req.audio_path, dtype="float32", always_2d=False)
-        if getattr(wav, "ndim", 1) > 1:
-            wav = wav.mean(axis=1)
-        player = AudioPlayer(wav, int(sr), device=req.device, volume=req.volume)
-    else:
-        from supertonic import TTS
-
-        with console.status("[bold white]Synthesizing audio...[/]", spinner="dots"):
-            tts = TTS(model=req.model, auto_download=True)
-            style = tts.get_voice_style(voice_name=req.voice)
-            wav, _ = tts.synthesize(
-                text=req.text,
-                voice_style=style,
-                total_steps=req.steps,
-                speed=req.speed,
-                lang=req.lang or detect_language(req.text),
-            )
-            if req.save:
-                tts.save_audio(wav, req.save)
-        player = AudioPlayer(wav, int(tts.sample_rate), device=req.device, volume=req.volume)
-    player.start()
+    player = None
     try:
+        wav, rate = prepare_audio(req, {})
+        player = AudioPlayer(wav, rate, device=req.device, volume=req.volume, request_id=req.request_id)
+        player.start()
         while not player.is_finished:
             time.sleep(0.05)
+        return 0
     except KeyboardInterrupt:
-        player.stop()
         return 130
-    player.stop()
-    return 0
+    except Exception as exc:
+        event("cli", "playback_failed", req.request_id, level="ERROR", error=type(exc).__name__)
+        console.print("[red]Playback failed.[/] Check the file, model and output device with tonik doctor.")
+        return 1
+    finally:
+        if player:
+            player.stop()
+
+
+def _play_request(req, no_ui):
+    event("cli", "play" if req.audio_path else "speak", req.request_id, state="headless" if no_ui else "gui")
+    return run_headless(req) if no_ui else show_or_enqueue(req)
 
 
 @app.command()
@@ -123,7 +131,9 @@ def speak(
     model: Annotated[str, typer.Option(help="Supertonic model name")] = "supertonic-3",
     device: Annotated[Optional[int], typer.Option(help="Output audio device index")] = None,
     save: Annotated[Optional[str], typer.Option(help="Optional path to save WAV output")] = None,
-    volume: Annotated[Optional[int], typer.Option(help="Volume percent (0-150); uses saved setting if omitted")] = None,
+    volume: Annotated[
+        Optional[int], typer.Option(help="Volume percent (0-150); uses saved setting if omitted")
+    ] = None,
     no_ui: Annotated[bool, typer.Option("--no-ui", help="Play audio without the popup UI")] = False,
 ) -> None:
     """Speak text aloud with the Windows bottom-pill UI (queues if daemon is running)."""
@@ -145,7 +155,7 @@ def speak(
         save=save,
         volume=None if volume is None else volume / 100.0,
     )
-    code = run_headless(req) if no_ui else show_or_enqueue(req)
+    code = _play_request(req, no_ui)
     raise typer.Exit(code=code)
 
 
@@ -153,13 +163,15 @@ def speak(
 def play(
     path: Annotated[Path, typer.Argument(help="Audio file path (WAV, FLAC, OGG, etc.)")],
     device: Annotated[Optional[int], typer.Option(help="Output audio device index")] = None,
-    volume: Annotated[Optional[int], typer.Option(help="Volume percent (0-150); uses saved setting if omitted")] = None,
+    volume: Annotated[
+        Optional[int], typer.Option(help="Volume percent (0-150); uses saved setting if omitted")
+    ] = None,
     no_ui: Annotated[bool, typer.Option("--no-ui", help="Play audio without the popup UI")] = False,
 ) -> None:
     """Queue and play an audio file with the bottom-pill UI."""
     resolved = path.expanduser().resolve()
     if not resolved.is_file():
-        console.print(f"[red]File not found:[/] {resolved}")
+        console.print("[red]File not found.[/]")
         raise typer.Exit(code=2)
 
     req = SpeechRequest(
@@ -167,7 +179,7 @@ def play(
         device=device,
         volume=None if volume is None else volume / 100.0,
     )
-    code = run_headless(req) if no_ui else show_or_enqueue(req)
+    code = _play_request(req, no_ui)
     raise typer.Exit(code=code)
 
 
@@ -196,6 +208,8 @@ def _spawn_detached_serve(warm: bool, model: str, voice: str) -> None:
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
+    if getattr(sys, "frozen", False):
+        kwargs["env"] = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
     subprocess.Popen(cmd, **kwargs)
 
 
@@ -204,7 +218,9 @@ def serve(
     warm: Annotated[bool, typer.Option("--warm", help="Preload Supertonic model at startup")] = False,
     model: Annotated[str, typer.Option(help="Model to preload when --warm is set")] = "supertonic-3",
     voice: Annotated[str, typer.Option(help="Voice style to preload when --warm is set")] = "M1",
-    foreground: Annotated[bool, typer.Option("--foreground", "-f", help="Run attached in the foreground")] = False,
+    foreground: Annotated[
+        bool, typer.Option("--foreground", "-f", help="Run attached in the foreground")
+    ] = False,
 ) -> None:
     """Run tonik as a low-overhead user-session daemon (detaches by default)."""
     if foreground:
@@ -213,17 +229,21 @@ def serve(
     from PySide6.QtWidgets import QApplication
 
     _qt = QApplication.instance() or QApplication(sys.argv)
-    if query_remote_status().get("state") != "off":
+    state = query_remote_status().get("state")
+    if state == "unresponsive":
+        raise DeliveryError("Daemon is not responding")
+    if state != "off":
         console.print("[yellow]Daemon already running.[/]")
         return
 
     _spawn_detached_serve(warm=warm, model=model, voice=voice)
-    for _ in range(30):
-        if query_remote_status(timeout_ms=150).get("state") != "off":
+    for _ in range(300 if warm else 60):
+        if query_remote_status(timeout_ms=150).get("state") in {"idle", "working"}:
             console.print("[green]Daemon started (detached).[/]")
             return
         time.sleep(0.1)
-    console.print("[green]Daemon launched in background.[/]")
+    console.print("[red]Daemon readiness timed out. Check tonik status.[/]")
+    raise typer.Exit(1)
 
 
 @app.command()
@@ -235,16 +255,21 @@ def status() -> None:
     info = query_remote_status()
     state = info.get("state", "off")
     color = {"off": "bright_black", "idle": "green", "working": "red"}.get(state, "white")
+    if info.get("backend"):
+        console.print(f"Backend: {info['backend']}  Log: {info.get('diagnostics', 'off')}")
     console.print(f"State: [{color} bold]{state}[/]  Queued: [bold]{info.get('queued', 0)}[/]")
 
 
 @app.command()
-def stop() -> None:
+def stop(
+    only_idle: Annotated[bool, typer.Option("--only-idle", help="Refuse to stop a busy daemon")] = False,
+) -> None:
     """Stop a running tonik serve daemon."""
     from PySide6.QtWidgets import QApplication
 
     _app = QApplication.instance() or QApplication(sys.argv)
-    if stop_remote_daemon():
+    if stop_remote_daemon(only_idle=only_idle):
+        event("cli", "stop_requested")
         console.print("[green]Daemon stopped.[/]")
     else:
         console.print("[yellow]Daemon is not running (off).[/]")
@@ -256,26 +281,31 @@ def autostart(
     warm: Annotated[bool, typer.Option("--warm", help="Preload model on login")] = False,
 ) -> None:
     """Manage login autostart for tonik serve (Windows Startup or Linux XDG)."""
+    event("autostart", "command", state=action)
     target, content = _autostart_target(warm=warm)
     if action == "install":
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        console.print(f"[green]Installed:[/] {target}")
+        console.print(f"[green]Installed:[/] {target.name}")
     elif action == "uninstall":
         if target.exists():
             target.unlink()
-            console.print(f"[green]Removed:[/] {target}")
+            console.print(f"[green]Removed:[/] {target.name}")
         else:
             console.print("[yellow]Not installed.[/]")
     else:
         exists = target.exists()
-        console.print(f"Autostart: [{'green' if exists else 'bright_black'}]{'enabled' if exists else 'disabled'}[/] ({target})")
+        console.print(
+            f"Autostart: [{'green' if exists else 'bright_black'}]{'enabled' if exists else 'disabled'}[/] ({target.name})"
+        )
 
 
 @app.command()
 def volume(
     action: Annotated[str, typer.Argument(help="show | up | down | set")] = "show",
-    value: Annotated[Optional[int], typer.Argument(help="Step percent for up/down (default 10), or target for set (0-150)")] = None,
+    value: Annotated[
+        Optional[int], typer.Argument(help="Step percent for up/down (default 10), or target for set (0-150)")
+    ] = None,
 ) -> None:
     """Get or adjust output volume (0-150%)."""
     cur = load_volume()
@@ -307,20 +337,31 @@ def doctor(
     voice: Annotated[str, typer.Option(help="Voice for --test-audio")] = "M1",
     no_ui: Annotated[bool, typer.Option("--no-ui", help="Run --test-audio without popup UI")] = False,
 ) -> None:
-    """Check Python, Windows audio devices, ONNX Runtime, and Supertonic."""
+    """Check Python, audio devices, ONNX Runtime, and Supertonic."""
     table = Table(title=f"{APP_NAME} v{APP_VERSION} — environment check", border_style="bright_black")
     table.add_column("Component", style="bold white")
     table.add_column("Status")
     ok = True
 
-    table.add_row("Python", f"[green]{sys.version.split()[0]}[/] ({sys.executable})")
-    for label, mod_name in [("supertonic", "supertonic"), ("onnxruntime", "onnxruntime"), ("PySide6", "PySide6")]:
+    table.add_row("Diagnostics", location())
+    if not test_audio or no_ui:
+        from PySide6.QtCore import QCoreApplication
+
+        _qt = QCoreApplication.instance() or QCoreApplication([])
+        info = query_remote_status()
+        table.add_row("Daemon", f"{info.get('state')} · log {info.get('diagnostics', 'off')}")
+    table.add_row("Python", f"[green]{sys.version.split()[0]}[/]")
+    for label, mod_name in [
+        ("supertonic", "supertonic"),
+        ("onnxruntime", "onnxruntime"),
+        ("PySide6", "PySide6"),
+    ]:
         try:
             mod = __import__(mod_name)
             extra = f" ({', '.join(mod.get_available_providers())})" if mod_name == "onnxruntime" else ""
             table.add_row(label, f"[green]{getattr(mod, '__version__', 'ok')}[/]{extra}")
         except Exception as exc:
-            table.add_row(label, f"[red]ERROR:[/] {exc}")
+            table.add_row(label, f"[red]ERROR:[/] {type(exc).__name__}")
             ok = False
 
     try:
@@ -331,19 +372,22 @@ def doctor(
         name = devs[idx]["name"] if idx is not None and idx >= 0 else "none"
         table.add_row("Audio out", f"[green]{name}[/] (index {idx})")
     except Exception as exc:
-        table.add_row("Audio out", f"[red]ERROR:[/] {exc}")
+        table.add_row("Audio out", f"[red]ERROR:[/] {type(exc).__name__}")
         ok = False
 
     caches = list(Path.home().glob(".cache/supertonic*"))
     table.add_row(
         "Model cache",
-        ", ".join(str(d) for d in caches) if caches else "[yellow]not downloaded yet (downloads on first run)[/]",
+        ", ".join(d.name for d in caches)
+        if caches
+        else "[yellow]not downloaded yet (downloads on first run)[/]",
     )
+    event("doctor", "passed" if ok else "failed")
     console.print(table)
 
     if test_audio and ok:
         req = SpeechRequest(text="Tonik audio check complete.", voice=voice, lang="en")
-        code = run_headless(req) if no_ui else show_or_enqueue(req)
+        code = _play_request(req, no_ui)
         raise typer.Exit(code=code)
 
     if not ok:
@@ -378,7 +422,9 @@ def devices() -> None:
 
     for idx, dev in enumerate(sd.query_devices()):
         if dev["max_output_channels"] > 0:
-            table.add_row("*" if idx == default_out else "", str(idx), dev["name"], f"{int(dev['default_samplerate'])} Hz")
+            table.add_row(
+                "*" if idx == default_out else "", str(idx), dev["name"], f"{int(dev['default_samplerate'])} Hz"
+            )
     console.print(table)
 
 
@@ -396,23 +442,44 @@ def _version_callback(value: bool) -> None:
 
 @app.callback()
 def _root_options(
+    ctx: typer.Context,
+    log_level: Annotated[
+        Optional[str], typer.Option("--log-level", help="off | debug | info | warning | error")
+    ] = None,
+    log_file: Annotated[Optional[Path], typer.Option("--log-file", help="Local JSONL destination")] = None,
     _version: Annotated[
         bool,
-        typer.Option("--version", "-v", callback=_version_callback, is_eager=True, help="Show version and exit."),
+        typer.Option(
+            "--version", "-v", callback=_version_callback, is_eager=True, help="Show version and exit."
+        ),
     ] = False,
 ) -> None:
     """Minimal Windows/Linux bottom-pill TTS player powered by Supertonic."""
+    if log_level:
+        if log_level.lower() not in ("off", "debug", "info", "warning", "error"):
+            raise typer.BadParameter("Invalid log level")
+        os.environ["TONIK_LOG_LEVEL"] = log_level
+    if log_file:
+        os.environ["TONIK_LOG_FILE"] = str(log_file.resolve())
+    command = ctx.invoked_subcommand
+    if command != "serve" or "--foreground" in sys.argv or "-f" in sys.argv:
+        configure("daemon" if command == "serve" else "cli")
+        event("cli", "command", state=command)
 
 
 @app.command()
 def update(
     stable_only: Annotated[bool, typer.Option("--stable", help="Ignore pre-releases")] = False,
-    restart: Annotated[bool, typer.Option("--restart/--no-restart", help="Restart daemon if it was running")] = True,
-    models: Annotated[bool, typer.Option("--models", help="Only check Supertonic PyPI version and warm model cache")] = False,
+    restart: Annotated[
+        bool, typer.Option("--restart/--no-restart", help="Restart daemon if it was running")
+    ] = True,
+    models: Annotated[
+        bool, typer.Option("--models", help="Only check Supertonic PyPI version and warm model cache")
+    ] = False,
     model: Annotated[str, typer.Option(help="Model to verify when --models is set")] = "supertonic-3",
     voice: Annotated[str, typer.Option(help="Voice style when --models is set")] = "M1",
 ) -> None:
-    """Stop tonik, fetch the latest GitHub release, and reinstall cleanly."""
+    """Check for an update and apply it when the daemon is idle."""
     if models:
         import supertonic
 
@@ -445,64 +512,135 @@ def _latest_github_release(include_prerelease: bool = True) -> dict:
     return data
 
 
-def _upgrade_frozen(release: dict) -> None:
-    asset_name = "tonik-windows-amd64.exe" if sys.platform == "win32" else "tonik-linux-amd64"
-    url = next((a["browser_download_url"] for a in release.get("assets", []) if a["name"] == asset_name), None)
-    if not url:
-        raise RuntimeError(f"Release asset '{asset_name}' not found.")
-
+def _stage_binaries(release, folder):
+    suffix = "windows-amd64.exe" if sys.platform == "win32" else "linux-amd64"
     exe = Path(sys.executable).resolve()
-    tmp = exe.with_suffix(".new")
-    old = exe.with_suffix(".old")
-    old.unlink(missing_ok=True)
-    urllib.request.urlretrieve(url, tmp)
-    if sys.platform != "win32":
-        tmp.chmod(0o755)
-        os.replace(tmp, exe)
-    else:
-        exe.rename(old)
-        tmp.rename(exe)
+    files = {f"tonik-{suffix}": exe}
+    for sibling in (f"tonik-mcp-{suffix}", "tonik-mcp" + exe.suffix):
+        if exe.with_name(sibling).is_file():
+            files[f"tonik-mcp-{suffix}"] = exe.with_name(sibling)
+            break
+    assets = {asset["name"]: asset for asset in release["assets"]}
+    staged = {}
+    for name, dest in files.items():
+        asset = assets[name]
+        path = folder / name
+        urllib.request.urlretrieve(asset["browser_download_url"], path)
+        if asset.get("digest"):
+            import hashlib
+
+            with path.open("rb") as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+            if "sha256:" + actual != asset["digest"]:
+                raise RuntimeError("Download digest mismatch")
+        if path.stat().st_size != asset["size"] or not asset["size"]:
+            raise RuntimeError("Incomplete download")
+        if sys.platform != "win32":
+            path.chmod(0o755)
+        staged[dest] = path
+    return staged
+
+
+def _replace_binaries(staged):
+    backups = {}
+    try:
+        for dest, path in staged.items():
+            previous = path.with_suffix(".previous")
+            dest.rename(previous)
+            backups[dest] = previous
+            path.rename(dest)
+        subprocess.run(
+            [sys.executable, "version"],
+            check=True,
+            capture_output=True,
+            timeout=30,
+            env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
+        )
+    except Exception:
+        for dest, previous in reversed(backups.items()):
+            os.replace(previous, dest)
+        event("update", "rollback")
+        raise
+
+
+def _wait_for_daemon(expected):
+    for _ in range(80):
+        if query_remote_status(150)["state"] in expected:
+            return
+        time.sleep(0.1)
+    raise RuntimeError("Daemon transition timed out")
+
+
+def _apply_update(install, restart):
+    status = query_remote_status()
+    if status["state"] not in ("idle", "off") or status.get("queued"):
+        raise RuntimeError("Daemon busy")
+    running = status["state"] == "idle"
+    if running and not stop_remote_daemon(only_idle=True):
+        raise RuntimeError("Stop failed")
+    if running:
+        _wait_for_daemon({"off"})
+    try:
+        install()
+        event("update", "installed")
+    finally:
+        if running and restart:
+            _spawn_detached_serve(False, "supertonic-3", "M1")
+            _wait_for_daemon({"idle", "working"})
+            event("update", "restarted")
 
 
 @app.command()
 def upgrade(
     stable_only: Annotated[bool, typer.Option("--stable", help="Ignore pre-releases")] = False,
-    restart: Annotated[bool, typer.Option("--restart/--no-restart", help="Restart daemon if it was running")] = True,
+    restart: Annotated[
+        bool, typer.Option("--restart/--no-restart", help="Restart daemon if it was running")
+    ] = True,
 ) -> None:
-    """Stop tonik, fetch the latest GitHub release, and reinstall cleanly."""
+    """Check release availability before interrupting an idle service."""
+    from packaging.version import Version
     from PySide6.QtWidgets import QApplication
 
     _qt = QApplication.instance() or QApplication(sys.argv)
-    was_running = query_remote_status().get("state") != "off"
-    if was_running:
-        stop_remote_daemon()
-        console.print("[bright_black]Stopped running daemon.[/]")
-
-    with console.status("[bold white]Checking latest GitHub release...[/]", spinner="dots"):
-        rel = _latest_github_release(include_prerelease=not stable_only)
-    tag = rel["tag_name"]
-    console.print(f"Target release: [bold]{tag}[/] (current: {APP_VERSION})")
-
-    if getattr(sys, "frozen", False):
-        with console.status(f"[bold white]Downloading {tag} binary...[/]", spinner="dots"):
-            _upgrade_frozen(rel)
-    else:
-        cmd = ["uv", "tool", "install", "--force", f"git+https://github.com/{REPO_SLUG}.git@{tag}"]
-        if sys.platform == "win32" and "uv\\tools\\tonik" in sys.executable.lower():
-            # Release running tonik.exe lock before uv replaces Scripts/tonik.exe.
-            restart_part = " && tonik serve" if (was_running and restart) else ""
-            shell_cmd = f'ping 127.0.0.1 -n 2 > nul && uv tool install --force "git+https://github.com/{REPO_SLUG}.git@{tag}"{restart_part}'
-            subprocess.Popen(["cmd", "/c", shell_cmd], creationflags=subprocess.CREATE_NO_WINDOW)
-            console.print(f"[green]Scheduled upgrade to {tag}.[/]")
+    if query_remote_status()["state"] not in ("off", "idle"):
+        console.print("Update deferred. Wait until the daemon is idle.")
+        raise typer.Exit(1)
+    try:
+        event("update", "lookup")
+        release = _latest_github_release(include_prerelease=not stable_only)
+        tag = release["tag_name"]
+        if Version(tag) <= Version(APP_VERSION):
+            console.print("Already up to date.")
             return
-        res = subprocess.run(cmd, check=False)
-        if res.returncode != 0:
-            raise typer.Exit(code=res.returncode)
+        if getattr(sys, "frozen", False):
+            # Windows keeps the previous executable mapped until we exit.
+            with tempfile.TemporaryDirectory(
+                dir=Path(sys.executable).resolve().parent, ignore_cleanup_errors=True
+            ) as tmp:
+                staged = _stage_binaries(release, Path(tmp))
+                _apply_update(lambda: _replace_binaries(staged), restart)
+        elif (Path(__file__).resolve().parent / ".git").exists():
+            console.print(f"Source checkout. Release {tag} available. Update this checkout with Git.")
+            return
+        else:
+            tool_dir = Path(subprocess.check_output(["uv", "tool", "dir"], text=True).strip())
+            if Path(sys.prefix).resolve() != (tool_dir / APP_NAME).resolve():
+                console.print("Update this environment with its original package manager.")
+                return
+            cmd = ["uv", "tool", "install", "--force", f"git+https://github.com/{REPO_SLUG}.git@{tag}"]
+            if sys.platform == "win32":
+                # Wait until the running launcher has released its executable.
+                from tonik_update import schedule
 
-    console.print(f"[green]Upgraded to {tag}.[/]")
-    if was_running and restart:
-        _spawn_detached_serve(warm=False, model="supertonic-3", voice="M1")
-        console.print("[green]Daemon restarted.[/]")
+                schedule(cmd, restart, APP_VERSION)
+                console.print("Update scheduled. Check tonik version and status after completion.")
+                return
+            _apply_update(lambda: subprocess.run(cmd, check=True), restart)
+        console.print(f"Updated to {tag}.")
+    except Exception as exc:
+        event("update", "failed", error=type(exc).__name__, level="ERROR")
+        console.print("[red]Update failed. Check tonik version and status.[/]")
+        raise typer.Exit(1) from None
 
 
 @app.command()
@@ -510,6 +648,7 @@ def uninstall(
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip confirmation prompt")] = False,
 ) -> None:
     """Stop daemon and remove autostart, config, and installed tonik tool."""
+    event("uninstall", "requested")
     if not yes:
         typer.confirm("Uninstall tonik (stops daemon and removes autostart/config/tool)?", abort=True)
 
@@ -523,14 +662,15 @@ def uninstall(
         startup_file, _ = _autostart_target()
         if startup_file.exists():
             startup_file.unlink()
-            console.print(f"[green]Removed autostart:[/] {startup_file}")
-    except Exception:
-        pass
+            console.print(f"[green]Removed autostart:[/] {startup_file.name}")
+    except OSError as exc:
+        event("uninstall", "autostart_failed", error=type(exc).__name__, level="WARNING")
 
-    cfg_dir = _config_path().parent
-    if cfg_dir.exists():
-        shutil.rmtree(cfg_dir, ignore_errors=True)
-        console.print(f"[green]Removed config:[/] {cfg_dir}")
+    config = _config_path()
+    if config.exists():
+        config.unlink()
+        event("uninstall", "config_removed")
+        console.print(f"[green]Removed config:[/] {config.name}")
 
     if getattr(sys, "frozen", False):
         exe = Path(sys.executable).resolve()
@@ -541,8 +681,11 @@ def uninstall(
             )
         else:
             exe.unlink(missing_ok=True)
-        console.print(f"[green]Scheduled binary removal:[/] {exe}")
+        console.print(f"[green]Scheduled binary removal:[/] {exe.name}")
     else:
+        if (Path(__file__).parent / ".git").exists():
+            console.print("Source checkout retained.")
+            return
         if sys.platform == "win32" and "uv\\tools\\tonik" in sys.executable.lower():
             subprocess.Popen(
                 ["cmd", "/c", f"ping 127.0.0.1 -n 2 > nul && uv tool uninstall {APP_NAME}"],
@@ -559,6 +702,20 @@ def uninstall(
 
 def main() -> None:
     raw = sys.argv[1:]
+    options = []
+    rest = []
+    args = iter(raw)
+    for arg in args:
+        if arg == "--":
+            rest.extend([arg, *args])
+            break
+        if arg.partition("=")[0] in ("--log-level", "--log-file"):
+            options.append(arg)
+            if "=" not in arg:
+                options.append(next(args, ""))
+        else:
+            rest.append(arg)
+    raw = rest
     known = {
         "speak",
         "play",
@@ -580,8 +737,14 @@ def main() -> None:
         "-v",
     }
     if not raw or (raw[0] not in known and raw[0] not in {"--help", "-h", "--version", "-v"}):
-        sys.argv = [sys.argv[0], "speak", *raw]
-    app()
+        raw.insert(0, "speak")
+    sys.argv = [sys.argv[0], *options, *raw]
+    try:
+        app()
+    except DeliveryError as exc:
+        event("cli", "delivery_error", level="ERROR")
+        console.print(f"[red]{exc}[/]")
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

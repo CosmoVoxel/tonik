@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import html
+import os
 import sys
+import time
 from collections import deque
 from pathlib import Path
 from typing import Optional
@@ -16,58 +19,45 @@ from PySide6.QtCore import (
     Qt,
     QThread,
     QTimer,
-    Signal,
+    Slot,
 )
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QPainter, QPainterPath, QPen
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QGuiApplication,
+    QIcon,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
 from PySide6.QtWidgets import QApplication, QWidget
 
-from audio import AudioPlayer, detect_language, load_volume
+from audio import AudioPlayer, prepare_audio
 from ipc import SpeechQueueServer, SpeechRequest, try_enqueue_remote
 from states import ErrorState, PausedState, PillState, SpeakingState, SynthesizingState
+from tonik_log import event as log_event
+from tonik_log import location
 
 
 class SynthWorker(QThread):
-    """Synthesizes a SpeechRequest off the UI thread."""
-
-    ready = Signal(object, int)
-    failed = Signal(str)
+    """Deliver one outcome through QThread.finished on the GUI thread."""
 
     def __init__(self, request: SpeechRequest, tts_cache: dict) -> None:
         super().__init__()
-        self._req = request
+        self.request = request
         self._tts_cache = tts_cache
+        self.error = self.result = None
 
-    def run(self) -> None:
+    def run(self):
         try:
-            if self._req.audio_path:
-                import soundfile as sf
-
-                wav, sr = sf.read(self._req.audio_path, dtype="float32", always_2d=False)
-                if getattr(wav, "ndim", 1) > 1:
-                    wav = wav.mean(axis=1)
-                self.ready.emit(wav, int(sr))
-                return
-
-            from supertonic import TTS
-
-            tts = self._tts_cache.get(self._req.model)
-            if tts is None:
-                tts = TTS(model=self._req.model, auto_download=True)
-                self._tts_cache[self._req.model] = tts
-
-            style = tts.get_voice_style(voice_name=self._req.voice)
-            wav, _ = tts.synthesize(
-                text=self._req.text,
-                voice_style=style,
-                total_steps=self._req.steps,
-                speed=self._req.speed,
-                lang=self._req.lang or detect_language(self._req.text),
+            req = self.request
+            samples, rate = prepare_audio(req, self._tts_cache)
+            self.result = AudioPlayer(
+                samples, rate, device=req.device, volume=req.volume, request_id=req.request_id
             )
-            if self._req.save:
-                tts.save_audio(wav, self._req.save)
-            self.ready.emit(wav, int(tts.sample_rate))
         except Exception as exc:
-            self.failed.emit(str(exc))
+            self.error = exc
 
 
 def _icon_path() -> Optional[Path]:
@@ -76,15 +66,22 @@ def _icon_path() -> Optional[Path]:
     return p if p.is_file() else None
 
 
+def frame_interval(refresh):
+    # WSLg sometimes reports zero or a nominal refresh rate.
+    return max(4, round(1000 / max(60.0, refresh)))
+
+
+def scroll_offset(span, width, progress):
+    return max(0, span - width) * min(1.0, max(0.0, (progress - 0.06) / 0.88))
+
+
 class TonikPill(QWidget):
     """Frameless bottom-center black/red/white audio pill with FIFO queue."""
 
     def __init__(self, initial: Optional[SpeechRequest] = None, daemon: bool = False) -> None:
         super().__init__()
         self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
+            Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFixedSize(420, 58)
@@ -104,24 +101,52 @@ class TonikPill(QWidget):
         self._close_hover = False
         self._drag_offset: Optional[QPoint] = None
         self._working = False
-        self._advancing = False
+        self._current = None
+        self.exit_code = 0
+        self._on_done = None
+        self._animation = QPropertyAnimation(self, b"pos", self)
+        self._animation.finished.connect(self._animation_done)
+        self._advance = QTimer(self)
+        self._advance.setSingleShot(True)
+        self._advance.timeout.connect(self._start_next)
+        self._reduced = os.getenv("TONIK_REDUCED_MOTION", "0") == "1"
+        self._motion = not self._reduced and not QGuiApplication.platformName().startswith("wayland")
+        self.setWindowTitle("Tonik")
+        log_event("ui", "display", backend=QGuiApplication.platformName())
         self._exiting = False
 
         self._server = SpeechQueueServer(self.enqueue, self.status_dict, self.shutdown, self._set_live_volume)
         self._tick = QTimer(self)
-        self._tick.setInterval(30)
+        self._tick.setTimerType(Qt.TimerType.PreciseTimer)
+        self._tick.setInterval(frame_interval(self.screen().refreshRate()))
+        self._last_frame = time.monotonic()
+        self._scroll_width = 0.0
+        self._text_cache = None
+        self._progress = 0.0
         self._tick.timeout.connect(self._on_tick)
+        self.winId()
+        self.windowHandle().screenChanged.connect(self._screen_changed)
 
         if self._queue:
             self._start_next()
 
+    def _screen_changed(self, screen):
+        if screen is not None:
+            self._tick.setInterval(frame_interval(screen.refreshRate()))
+
     def status_dict(self) -> dict:
-        return {"state": "working" if self._working else "idle", "queued": len(self._queue)}
+        return {
+            "state": "working" if self._working else "idle",
+            "queued": len(self._queue),
+            "backend": QGuiApplication.platformName(),
+            "diagnostics": location(),
+        }
 
     def enqueue(self, req: SpeechRequest) -> None:
         if self._exiting:
-            return
+            raise RuntimeError("Closing")
         self._queue.append(req)
+        log_event("queue", "enqueue", req.request_id, count=len(self._queue))
         if not self._working:
             self._start_next()
         else:
@@ -132,127 +157,163 @@ class TonikPill(QWidget):
             self._player.set_volume(volume)
 
     def _start_next(self) -> None:
+        self._advance.stop()
+        if self._player is not None:
+            self._player.stop()
+            self._player = None
         if not self._queue:
             self._finish_batch()
             return
-
         req = self._queue.popleft()
-        self._advancing = False
+        self._current = req
+        self._progress = 0.0
+        self._scroll_width = 0.0
+        self._text_cache = None
+        log_event("queue", "dequeue", req.request_id, count=len(self._queue))
         self._snippet = Path(req.audio_path).name if req.audio_path else " ".join(req.text.split())
+        self.setToolTip("<qt>" + html.escape(self._snippet) + "</qt>")
+        self.setAccessibleName(self._snippet)
         self._state = SynthesizingState()
-
-        if self._player is not None:
-            self._player.stop()
-            self._player = None
-
         if not self._working:
             self._working = True
+            self._last_frame = time.monotonic()
             self._tick.start()
             self._slide_in()
+        if self._worker is None:
+            self._prepare()
 
-        self._worker = SynthWorker(req, self._tts_cache)
-        self._worker.ready.connect(lambda wav, sr: self._on_audio_ready(wav, sr, req.device, req.volume))
-        self._worker.failed.connect(self._on_synth_failed)
+    def _prepare(self):
+        self._worker = SynthWorker(self._current, self._tts_cache)
+        self._worker.finished.connect(self._worker_finished)
         self._worker.start()
 
-    def _finish_batch(self) -> None:
-        self._working = False
+    @Slot()
+    def _worker_finished(self):
+        worker, self._worker = self._worker, None
+        worker.wait()
+        worker.deleteLater()
+        if self._exiting:
+            QApplication.exit(0)
+            return
+        if worker.request is not self._current:
+            log_event("queue", "stale_result", worker.request.request_id)
+            if self._current:
+                self._prepare()
+            return
+        req = self._current
+        try:
+            if worker.error:
+                raise worker.error
+            self._player = worker.result
+            self._player.start()
+            self._state = SpeakingState()
+            log_event("ui", "speaking", req.request_id)
+        except Exception as exc:
+            if self._player:
+                self._player.stop()
+                self._player = None
+            log_event("ui", "failed", req.request_id, error=type(exc).__name__, level="ERROR")
+            self._state = ErrorState("Cannot play audio" if req.audio_path else "Speech unavailable")
+            self._advance.start(2600)
+            if not self._daemon:
+                self.exit_code = 1
+
+    def _clear(self):
+        self._advance.stop()
         self._tick.stop()
+        self._working = False
+        self._queue.clear()
+        self._current = None
         if self._player is not None:
             self._player.stop()
             self._player = None
 
+    def _finish_batch(self):
+        self._clear()
         if self._daemon:
             self._slide_out(self.hide)
         else:
             self.shutdown()
 
-    def dismiss(self) -> None:
-        """Stop current playback and clear queue; stay idle in daemon mode."""
-        self._queue.clear()
+    def dismiss(self):
+        if self._current:
+            log_event("queue", "cancel", self._current.request_id, count=len(self._queue))
         self._finish_batch()
 
-    def shutdown(self) -> None:
-        """Stop server and exit the Qt application."""
+    def shutdown(self):
         if self._exiting:
             return
         self._exiting = True
-        self._queue.clear()
-        self._tick.stop()
+        self._clear()
         self._server.close()
-        if self._player is not None:
-            self._player.stop()
-        if self.isVisible():
-            self._slide_out(QApplication.quit)
+        log_event("daemon", "shutdown")
+        if self._worker is not None:
+            self.hide()
+        elif self.isVisible():
+            self._slide_out(lambda: QApplication.exit(0))
         else:
             QApplication.quit()
 
-    def _slide_in(self) -> None:
-        avail = QGuiApplication.primaryScreen().availableGeometry()
-        end_pos = QPoint(
-            avail.x() + (avail.width() - self.width()) // 2,
-            avail.y() + avail.height() - self.height() - 18,
-        )
-        start_pos = QPoint(end_pos.x(), end_pos.y() + 44)
-        self.move(start_pos)
-        self.setWindowOpacity(0.0)
-        self.show()
-        self._animate_move_opacity(start_pos, end_pos, 0.0, 1.0, 240, QEasingCurve.Type.OutCubic)
-
-    def _slide_out(self, on_done) -> None:
-        start_pos = self.pos()
-        end_pos = QPoint(start_pos.x(), start_pos.y() + 36)
-        self._animate_move_opacity(
-            start_pos, end_pos, self.windowOpacity(), 0.0, 190, QEasingCurve.Type.InCubic, on_done
-        )
-
-    def _animate_move_opacity(
-        self, start_pos, end_pos, start_op, end_op, duration_ms, curve, on_done=None
-    ) -> None:
-        self._anim_pos = QPropertyAnimation(self, b"pos", self)
-        self._anim_pos.setDuration(duration_ms)
-        self._anim_pos.setStartValue(start_pos)
-        self._anim_pos.setEndValue(end_pos)
-        self._anim_pos.setEasingCurve(curve)
-
-        self._anim_op = QPropertyAnimation(self, b"windowOpacity", self)
-        self._anim_op.setDuration(duration_ms)
-        self._anim_op.setStartValue(start_op)
-        self._anim_op.setEndValue(end_op)
-        if on_done is not None:
-            self._anim_op.finished.connect(on_done)
-
-        self._anim_pos.start()
-        self._anim_op.start()
-
-    def _on_audio_ready(
-        self, wav: np.ndarray, sample_rate: int, device: Optional[int], volume: Optional[float]
-    ) -> None:
-        if not self._working or self._exiting:
+    def closeEvent(self, e):
+        if self._exiting:
+            e.accept()
             return
-        try:
-            vol = load_volume() if volume is None else volume
-            self._player = AudioPlayer(wav, sample_rate, device=device, volume=vol)
-            self._player.start()
-            self._state = SpeakingState()
-        except Exception as exc:
-            self._on_synth_failed(str(exc))
+        e.ignore()
+        self.dismiss()
 
-    def _on_synth_failed(self, msg: str) -> None:
-        self._state = ErrorState(msg)
-        QTimer.singleShot(2600, self._start_next)
+    def _slide_in(self):
+        avail = QGuiApplication.primaryScreen().availableGeometry()
+        end = QPoint(avail.center().x() - self.width() // 2, avail.bottom() - self.height() - 17)
+        self._animation.stop()
+        if self._motion:
+            self.move(end + QPoint(0, 44))
+        else:
+            self.move(end)
+        self.show()
+        if self._motion:
+            self._animate(end, 240, QEasingCurve.Type.OutCubic)
 
-    def _on_tick(self) -> None:
-        self._phase += 0.16
-        self._levels = self._state.next_levels(self._levels, self._phase, self._player)
-        if (
-            isinstance(self._state, SpeakingState)
-            and self._player is not None
-            and self._player.is_finished
-            and not self._advancing
-        ):
-            self._advancing = True
-            QTimer.singleShot(220, self._start_next)
+    def _slide_out(self, on_done):
+        self._animation.stop()
+        if not self._motion:
+            on_done()
+            return
+        self._animate(self.pos() + QPoint(0, 36), 190, QEasingCurve.Type.InCubic, on_done)
+
+    def _animate(self, end, duration, curve, on_done=None):
+        self._animation.setStartValue(self.pos())
+        self._animation.setEndValue(end)
+        self._animation.setDuration(duration)
+        self._animation.setEasingCurve(curve)
+        self._on_done = on_done
+        self._animation.start()
+
+    def _animation_done(self):
+        if self._on_done:
+            self._on_done()
+
+    def _on_tick(self):
+        now = time.monotonic()
+        dt = min(0.1, now - self._last_frame)
+        self._last_frame = now
+        self._phase += dt * 5.33
+        levels = self._state.next_levels(self._levels, self._phase, self._player)
+        if isinstance(self._state, SpeakingState):
+            self._levels += (levels - self._levels) * min(1.0, dt * 24)
+            # Interpolate between audio callbacks while following the playback clock.
+            target = self._player.progress
+            self._scroll_width = min(24.0, self._scroll_width + dt * 96) if self._queue else 0.0
+            if self._player.is_finished:
+                self._progress = 1.0
+            elif self._player.duration > 0:
+                delta = dt / self._player.duration
+                self._progress = min(
+                    target, self._progress + delta + max(0, target - self._progress - 2 * delta) * 0.2
+                )
+        else:
+            self._levels = levels
+        if isinstance(self._state, SpeakingState) and self._player.is_finished and not self._advance.isActive():
+            self._advance.start(220)
         self.update()
 
     def _close_rect(self) -> QRectF:
@@ -282,6 +343,7 @@ class TonikPill(QWidget):
             self.dismiss()
         elif event.key() == Qt.Key.Key_Space and self._player is not None:
             paused = self._player.toggle_pause()
+            log_event("ui", "paused" if paused else "resumed", self._current.request_id)
             self._state = PausedState() if paused else SpeakingState()
             self.update()
 
@@ -321,14 +383,41 @@ class TonikPill(QWidget):
 
         painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Medium))
         painter.setPen(QColor("#F5F5F5"))
-        elided = painter.fontMetrics().elidedText(
-            self._state.status_text(self._snippet), Qt.TextElideMode.ElideRight, int(content_w)
-        )
-        painter.drawText(
-            QRectF(content_x, 10.0, content_w, 18.0),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            elided,
-        )
+        text = self._state.status_text(self._snippet)
+        metrics = painter.fontMetrics()
+        if isinstance(self._state, PausedState) and metrics.horizontalAdvance(text) > content_w:
+            text = self._snippet
+        width = content_w
+        viewport = QRectF(content_x, 10.0, width, 18.0)
+        align = Qt.AlignmentFlag
+        color = QColor("#F5F5F5")
+        painter.save()
+        painter.setClipRect(viewport)
+        if self._reduced or not self._player:
+            text = metrics.elidedText(text, Qt.TextElideMode.ElideRight, int(width))
+        span = metrics.horizontalAdvance(text)
+        shift = scroll_offset(span, width + badge_w - self._scroll_width, self._progress)
+        if span > width and span < 16000:
+            # Cache a 2x strip to retain fractional horizontal movement on low-DPI screens.
+            if self._text_cache is None or self._text_cache[0] != text:
+                strip = QImage((span + 4) * 2, 36, QImage.Format.Format_ARGB32_Premultiplied)
+                strip.fill(Qt.GlobalColor.transparent)
+                canvas = QPainter(strip)
+                canvas.scale(2, 2)
+                canvas.setFont(painter.font())
+                canvas.setPen(color)
+                canvas.drawText(QRectF(0, 0, span + 4, 18), align.AlignLeft | align.AlignVCenter, text)
+                canvas.end()
+                self._text_cache = (text, strip)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawImage(viewport, self._text_cache[1], QRectF(shift * 2, 0, width * 2, 36))
+        else:
+            painter.drawText(
+                QRectF(content_x - shift, 10, max(width, span + 2), 18),
+                align.AlignLeft | align.AlignVCenter,
+                text,
+            )
+        painter.restore()
 
         if self._queue:
             painter.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
@@ -339,21 +428,23 @@ class TonikPill(QWidget):
                 f"+{len(self._queue)}",
             )
 
-        track_w = max(40.0, self.width() - content_x - 50.0 - 64.0)
+        painter.setFont(QFont("Consolas", 8))
+        time_text = self._state.time_text(self._player)
+        time_width = max(58, painter.fontMetrics().horizontalAdvance(time_text) + 2)
+        track_w = max(40.0, self.width() - content_x - 56.0 - time_width)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor("#262626"))
         painter.drawRoundedRect(QRectF(content_x, 35.0, track_w, 3.0), 1.5, 1.5)
-        progress = self._state.progress(self._player)
+        progress = self._progress
         if progress > 0.0:
             painter.setBrush(QColor("#EF4444"))
             painter.drawRoundedRect(QRectF(content_x, 35.0, max(3.0, track_w * progress), 3.0), 1.5, 1.5)
 
-        painter.setFont(QFont("Consolas", 8))
         painter.setPen(QColor("#A3A3A3"))
         painter.drawText(
-            QRectF(content_x + track_w + 6.0, 28.0, 58.0, 16.0),
+            QRectF(content_x + track_w + 6.0, 28.0, time_width, 16.0),
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            self._state.time_text(self._player),
+            time_text,
         )
 
     def _draw_close_button(self, painter: QPainter) -> None:
@@ -365,8 +456,14 @@ class TonikPill(QWidget):
         x_color = QColor("#FFFFFF") if self._close_hover else QColor("#EF4444")
         painter.setPen(QPen(x_color, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         pad = 7.5
-        painter.drawLine(QPoint(int(cr.left() + pad), int(cr.top() + pad)), QPoint(int(cr.right() - pad), int(cr.bottom() - pad)))
-        painter.drawLine(QPoint(int(cr.right() - pad), int(cr.top() + pad)), QPoint(int(cr.left() + pad), int(cr.bottom() - pad)))
+        painter.drawLine(
+            QPoint(int(cr.left() + pad), int(cr.top() + pad)),
+            QPoint(int(cr.right() - pad), int(cr.bottom() - pad)),
+        )
+        painter.drawLine(
+            QPoint(int(cr.right() - pad), int(cr.top() + pad)),
+            QPoint(int(cr.left() + pad), int(cr.bottom() - pad)),
+        )
 
 
 def show_or_enqueue(req: SpeechRequest) -> int:
@@ -377,7 +474,9 @@ def show_or_enqueue(req: SpeechRequest) -> int:
     if try_enqueue_remote(req):
         return 0
     _pill = TonikPill(initial=req, daemon=False)
-    return qt_app.exec()
+    qt_app.setQuitOnLastWindowClosed(False)
+    code = qt_app.exec()
+    return code or _pill.exit_code
 
 
 def run_daemon(warm: bool = False, model: str = "supertonic-3", voice: str = "M1") -> int:

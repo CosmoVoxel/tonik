@@ -9,6 +9,7 @@ if (Test-Path (Join-Path $Dir ".git")) {
 }
 
 uv run --no-project (Join-Path $Dir "tonik.py") doctor
-Write-Host "`nInstalled in: $Dir"
-Write-Host "Start daemon: powershell -ExecutionPolicy Bypass -File `"$Dir\tonik.ps1`" serve"
-Write-Host "MCP path:     $($Dir.Replace('\', '\\'))\\mcp_server.py"
+if ($LASTEXITCODE -ne 0) { throw "Tonik diagnostics failed." }
+Write-Host 'Installed in the local app data folder.'
+Write-Host 'Start daemon: uv run --no-project "$env:LOCALAPPDATA\tonik\tonik.py" serve'
+Write-Host 'MCP server: mcp_server.py in the same folder.'

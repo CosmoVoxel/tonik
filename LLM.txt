@@ -11,12 +11,15 @@
 
 ## Files
 
-- `tonik.py`: Typer + Rich CLI (`speak`, `serve`, `status`, `stop`, `autostart`, `doctor`, `voices`, `devices`, `update`).
+- `tonik.py`: Typer + Rich CLI (`speak`, `play`, `volume`, `serve`, `status`, `stop`, `autostart`, `doctor`, `voices`, `devices`, `version`, `update`, `upgrade`, `uninstall`).
 - `ui.py`: PySide6 frameless bottom pill (`TonikPill`), `SynthWorker`, `show_or_enqueue`, `run_daemon`.
 - `states.py`: `PillState` ABC (`SynthesizingState`, `SpeakingState`, `PausedState`, `ErrorState`).
 - `audio.py`: `AudioPlayer` (`sounddevice`) and `detect_language`.
 - `ipc.py`: `SpeechRequest`, `SpeechQueueServer`, `try_enqueue_remote`, `query_remote_status`, `stop_remote_daemon`.
-- `mcp_server.py`: FastMCP (`mcp>=1.0.0,<2`) server with `speak` and `status` tools.
+- `mcp_server.py`: FastMCP (`mcp>=1.0.0,<2`) server with `speak`, `play` and `status` tools.
+- `tonik_log.py`: optional queued JSON diagnostics.
+- `tonik_update.py`: Windows uv tool update helper.
+- `tests/`: pytest regression suite.
 - `tonik.ps1`: Detached Windows PowerShell launcher.
 
 ## Core Rules for Agents

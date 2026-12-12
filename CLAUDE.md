@@ -11,6 +11,7 @@ Read [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [AGENTS.md]
   ```powershell
   uv run --no-project tonik.py doctor
   uv run --no-project --with "mcp>=1.0.0,<2" --with PySide6 --python 3.13 python -c "import mcp_server"
+  uv run --no-project --python .test-env python -m pytest -q  # see CONTRIBUTING.md
   ```
 
 ## Spoken Reports

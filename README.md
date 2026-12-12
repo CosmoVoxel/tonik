@@ -22,8 +22,8 @@
 
 - **No Electron, no bloat** — pure Python + PySide6 frameless pill (`420 × 58`) in matte black, red, and white.
 - **Zero `.venv` pollution** — PEP 723 inline dependencies runnable anywhere with `uv run --no-project`.
-- **0% CPU idle daemon** — `tonik serve` sleeps in your Windows `Default` desktop, slides up on speech, and drains a FIFO queue (`+N`).
-- **Agent-native via FastMCP** — `mcp_server.py` exposes `speak` and `status` tools so AI agents deliver short, humanized spoken reports.
+- **Idle daemon** — `tonik serve` sleeps in your Windows `Default` desktop, slides up on speech, and drains a FIFO queue (`+N`).
+- **Agent-native via FastMCP** — `mcp_server.py` exposes `speak`, `play` and `status` tools so AI agents deliver short, humanized spoken reports.
 - **Offline & fast** — runs locally on CPU via Supertonic ONNX (`en`, `pl`, `ru` and 28 more languages).
 
 ## Platform Support
@@ -101,7 +101,7 @@ stateDiagram-v2
 | `Esc` or red `✕` | Stop playback and clear queue |
 | Drag pill | Reposition anywhere on screen |
 | `--voice` | `M1`–`M5` (male), `F1`–`F5` (female) |
-| `--lang` | `en`, `pl`, `ru` (auto-detected if omitted) |
+| `--lang` | Explicit language takes priority. Cyrillic and distinctive Polish letters help detection. Ambiguous Latin text defaults to English. |
 | `--speed` / `--no-ui` / `--save` | Rate multiplier, headless audio, or WAV export |
 
 <details>
@@ -110,7 +110,7 @@ stateDiagram-v2
 ```powershell
 uv run --no-project tonik.py play path/to/audio.wav # Queue & play an audio file
 uv run --no-project tonik.py volume up             # Adjust volume (show | up | down | set)
-uv run --no-project tonik.py serve --warm          # Foreground daemon with preloaded model
+uv run --no-project tonik.py serve --foreground --warm          # Foreground daemon with preloaded model
 uv run --no-project tonik.py status                # Check state: off | idle | working
 uv run --no-project tonik.py stop                  # Stop running daemon
 uv run --no-project tonik.py autostart status      # Check Windows/Linux Startup entry
@@ -138,10 +138,43 @@ Add to `~/.gemini/config/mcp_config.json` (using `tonik-mcp` from Option 1/2, or
 
 </details>
 
+## Playback and diagnostics
+
+Long text scrolls across the original 420 × 58 pill. Scrolling follows estimated playback progress and freezes on pause. Hover to read the full text. Set `TONIK_REDUCED_MOTION=1` before launch to disable scrolling and sliding. The daemon reads these options at startup.
+
+File logging is off by default. From the repository root, start a new daemon with:
+
+```powershell
+uv run --no-project tonik.py serve --log-level debug --log-file tonik.jsonl
+uv run --no-project tonik.py status
+```
+
+A running daemon keeps its current settings. Use `stop --only-idle` before restarting it. CLI playback and `--no-ui` accept the same logging flags. For MCP or login startup, set `TONIK_LOG_LEVEL` and optionally `TONIK_LOG_FILE` in the launch environment. Levels are off, debug, info, warning and error. The default destination is the per-user Tonik log folder. Use a distinct file for each independent writer. MCP appends a process suffix. Status and doctor show the file name without the parent directories.
+
+Loguru writes JSON Lines on a background thread. Files rotate at 5 MB with a seven-day retention policy for rotated files. A full queue can drop diagnostics so playback can continue. Records include timings and request IDs. Speech, raw input paths, audio samples and exception messages are excluded. Review any logs before sharing.
+
+### Linux and WSL 2
+
+Install uv and the Linux audio and display libraries in the distro. On Ubuntu with WSLg:
+
+```bash
+sudo apt install libportaudio2 libasound2-plugins libegl1 libxkbcommon0 libdbus-1-3
+uv run --no-project tonik.py doctor
+uv run --no-project tonik.py devices
+QT_QPA_PLATFORM=wayland uv run --no-project tonik.py speak --lang en "Checking the desktop player."
+```
+
+If no default device appears, check the WSLg PulseAudio connection and the ALSA PulseAudio plugin. Use `--device` with an available output index. X11 via `QT_QPA_PLATFORM=xcb` may need additional xcb libraries. Run the daemon and its clients inside the same OS. The first synthesis downloads model files unless already cached. Linux login startup needs a desktop session.
+
+### Updates
+
+The updater defers while the queue is active. `update --stable` ignores prereleases. A Git checkout reports available releases and stays under Git control. A uv tool installation updates through uv. Standalone updates stage the CLI and an adjacent MCP binary when present. Close clients using the old MCP binary first. On Windows, scheduled uv tool updates finish after the launcher exits. Check `version` and `status` afterwards.
+
 ## Documentation
 
 | Doc | Purpose |
 | :--- | :--- |
+| [ROADMAP.md](ROADMAP.md) | Development priorities and validation results |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Module layout, `PillState` classes, `QLocalServer` IPC, and desktop isolation |
 | [AGENTS.md](AGENTS.md) | Agent workflow: MCP `status` -> `speak`, `humanizer`, `en`/`pl`/`ru` policy |
 | [CLAUDE.md](CLAUDE.md) | Quick rules and verification commands for AI coding assistants |

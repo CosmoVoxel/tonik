@@ -2,6 +2,15 @@
 
 All notable changes to `tonik` are documented here.
 
+## [0.5.0-rc.9] - 2026-12-12
+
+- Preserve the original opaque pill and scroll long captions with playback. Adapt repaint timing to the display and pause scrolling with audio.
+- Handle cancellation while preparing audio, delayed queue callbacks, partial IPC messages, unconfirmed delivery and competing listeners.
+- Share audio preparation between CLI and GUI, handle one-sample recordings and recognize Polish diacritics.
+- Add opt-in asynchronous JSON diagnostics, rotation, privacy checks and request correlation.
+- Defer busy updates, stage standalone files and attempt rollback on replacement failure.
+- Add pytest coverage, artifact checks and WSLg verification. Native Linux desktop login and multi-monitor testing remain open.
+
 ## [0.5.0-rc.8] - 2026-12-09
 
 ### Added

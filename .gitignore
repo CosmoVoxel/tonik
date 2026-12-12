@@ -3,3 +3,10 @@ __pycache__/
 *.wav
 .venv/
 .pytest_cache/
+*.jsonl
+*.log
+build/
+dist/
+*.spec
+.test-env/
+.build-venv/

@@ -24,3 +24,16 @@ uv run --no-project tonik.py doctor
 uv run --no-project tonik.py voices
 uv run --no-project tonik.py devices
 ```
+
+### Pytest
+
+Create an isolated test environment once from the repository root. Repeat with Python 3.11 to cover the lower bound. On Linux, install PortAudio and the Qt runtime libraries listed in README.
+
+```sh
+uv venv --python 3.14 .test-env
+uv pip install --python .test-env -r pyproject.toml --group test
+uv run --no-project --python .test-env python -m pytest -q
+uv run --no-project --with detect-secrets python scripts/check_repository.py
+```
+
+Tests use offscreen Qt, temporary configuration and unique IPC names. Keep the existing desktop daemon separate. Record the OS, display backend, build and test result when reporting a UI issue. Omit local paths, private utterances and complete log files.

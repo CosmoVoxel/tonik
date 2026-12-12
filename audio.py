@@ -6,20 +6,46 @@ import json
 import math
 import os
 import re
-import sys
+import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
+from platformdirs import user_config_path
+
+from ipc import SpeechRequest
+from tonik_log import elapsed, event
 
 
 def _config_path() -> Path:
-    if sys.platform == "win32":
-        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming")
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base / "tonik" / "config.json"
+    return user_config_path("tonik", appauthor=False, roaming=True) / "config.json"
+
+
+def settings() -> dict:
+    try:
+        data = json.loads(_config_path().read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        event("config", "fallback", level="WARNING")
+    return {}
+
+
+def save_settings(**values):
+    path = _config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {**settings(), **values}
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
+        json.dump(data, tmp, indent=2)
+    try:
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    event("config", "saved")
 
 
 def clamp_volume(volume: float) -> float:
@@ -28,29 +54,15 @@ def clamp_volume(volume: float) -> float:
 
 def load_volume() -> float:
     """Return saved output volume multiplier (0.0 to 1.5, default 1.0)."""
-    path = _config_path()
-    if not path.exists():
-        return 1.0
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return clamp_volume(data.get("volume", 1.0))
-    except Exception:
+        return clamp_volume(settings().get("volume", 1.0))
+    except (TypeError, ValueError):
         return 1.0
 
 
 def save_volume(volume: float) -> float:
-    """Persist output volume multiplier and return clamped value."""
     vol = clamp_volume(volume)
-    path = _config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = {}
-    if path.exists():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
-    data["volume"] = vol
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    save_settings(volume=vol)
     return vol
 
 
@@ -64,7 +76,45 @@ def detect_language(text: str) -> str:
         return "ko"
     if re.search(r"[\u0600-\u06FF]", text):
         return "ar"
+    if re.search(r"[ąćęłńśźż]", text, re.I):
+        return "pl"
     return "en"
+
+
+def prepare_audio(req: SpeechRequest, cache: dict):
+    """Decode or synthesize in the caller's worker, shared by CLI and Qt."""
+    started = time.monotonic()
+    if req.audio_path:
+        import soundfile as sf
+
+        wav, rate = sf.read(req.audio_path, dtype="float32", always_2d=True)
+        if not len(wav):
+            raise ValueError("Empty recording")
+        event("decoder", "decoded", req.request_id, frames=len(wav), rate=rate, elapsed_ms=elapsed(started))
+        return wav.mean(axis=1), int(rate)
+
+    from supertonic import TTS
+
+    if req.model not in cache:
+        event("synth", "loading", req.request_id)
+        cache[req.model] = TTS(model=req.model, auto_download=True)
+    else:
+        event("synth", "cache_hit", req.request_id)
+    tts = cache[req.model]
+    lang = req.lang or detect_language(req.text)
+    event("synth", "prepare", req.request_id, lang=lang, voice=req.voice)
+    wav, _ = tts.synthesize(
+        text=req.text,
+        voice_style=tts.get_voice_style(voice_name=req.voice),
+        total_steps=req.steps,
+        speed=req.speed,
+        lang=lang,
+    )
+    if req.save:
+        tts.save_audio(wav, req.save)
+        event("synth", "exported", req.request_id)
+    event("synth", "ready", req.request_id, elapsed_ms=elapsed(started))
+    return wav, int(tts.sample_rate)
 
 
 def format_time(seconds: float) -> str:
@@ -76,7 +126,7 @@ def normalize_loudness(samples: np.ndarray, sample_rate: int, target_lufs: float
     """Normalize speech loudness using pyloudnorm (ITU-R BS.1770-4) with -1 dBFS peak ceiling."""
     import pyloudnorm as pyln
 
-    arr = np.asarray(samples, dtype=np.float32).squeeze()
+    arr = np.atleast_1d(np.asarray(samples, dtype=np.float32).squeeze())
     if arr.ndim > 1:
         arr = arr.mean(axis=0)
     if not arr.size or float(np.max(np.abs(arr))) < 1e-6:
@@ -86,7 +136,10 @@ def normalize_loudness(samples: np.ndarray, sample_rate: int, target_lufs: float
     if arr.shape[0] > int(sample_rate * 0.45):
         loudness = pyln.Meter(int(sample_rate)).integrated_loudness(arr)
         if math.isfinite(loudness):
-            arr = pyln.normalize.loudness(arr, loudness, target_lufs)
+            # Apply the smaller gain once so intermediate peaks never clip.
+            peak = float(np.max(np.abs(arr)))
+            gain = min(10 ** ((target_lufs - loudness) / 20), 10 ** (-1 / 20) / peak)
+            arr = arr * gain
 
     if float(np.max(np.abs(arr))) > 0.891:  # -1.0 dBFS ceiling
         arr = pyln.normalize.peak(arr, -1.0)
@@ -102,14 +155,27 @@ class AudioPlayer:
         sample_rate: int,
         device: Optional[int] = None,
         volume: Optional[float] = None,
+        request_id: Optional[str] = None,
     ) -> None:
         import sounddevice as sd
 
+        self.request_id = request_id
         self._sd = sd
         self.sample_rate = int(sample_rate)
         self.samples = normalize_loudness(samples, self.sample_rate)
         self.total_frames = int(self.samples.shape[0])
+        if not self.total_frames:
+            raise ValueError("Empty recording")
         self.device = device
+        event(
+            "audio",
+            "normalized",
+            request_id,
+            frames=self.total_frames,
+            rate=self.sample_rate,
+            peak=float(np.max(np.abs(self.samples))),
+        )
+        self._clipped = 0
 
         self._lock = threading.Lock()
         self._volume = clamp_volume(load_volume() if volume is None else volume)
@@ -144,6 +210,7 @@ class AudioPlayer:
     def set_volume(self, volume: float) -> None:
         with self._lock:
             self._volume = clamp_volume(volume)
+        event("audio", "volume", self.request_id, volume=self._volume)
 
     def toggle_pause(self) -> bool:
         with self._lock:
@@ -167,6 +234,9 @@ class AudioPlayer:
             callback=_cb,
         )
         self._stream.start()
+        event(
+            "audio", "started", self.request_id, device=self.device, rate=self.sample_rate, volume=self._volume
+        )
 
     def _audio_callback(self, outdata: np.ndarray, frames: int) -> None:
         with self._lock:
@@ -186,7 +256,9 @@ class AudioPlayer:
                 self._levels *= 0.5
                 raise self._sd.CallbackStop()
 
-            chunk = np.clip(self.samples[self._cursor : end] * self._volume, -1.0, 1.0)
+            chunk = self.samples[self._cursor : end] * self._volume
+            self._clipped += int(np.count_nonzero(np.abs(chunk) > 1))
+            np.clip(chunk, -1.0, 1.0, out=chunk)
             outdata[:chunk_len, 0] = chunk
             if chunk_len < frames:
                 outdata[chunk_len:, 0] = 0.0
@@ -217,6 +289,13 @@ class AudioPlayer:
             try:
                 self._stream.stop()
                 self._stream.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                event("audio", "close_failed", self.request_id, error=type(exc).__name__, level="ERROR")
+            event(
+                "audio",
+                "finished" if self._finished else "stopped",
+                self.request_id,
+                frames=self._cursor,
+                clipped=self._clipped,
+            )
             self._stream = None

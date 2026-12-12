@@ -11,6 +11,4 @@ else
 fi
 
 uv run --no-project "$DIR/tonik.py" doctor || true
-printf "\nInstalled in: %s\n" "$DIR"
-printf "Start daemon: uv run --no-project \"%s/tonik.py\" serve\n" "$DIR"
-printf "MCP path:     %s/mcp_server.py\n" "$DIR"
+printf '%s\n' 'Installed in the user data directory.' 'Start from the tonik checkout with uv run --no-project tonik.py serve' 'MCP server: mcp_server.py'
