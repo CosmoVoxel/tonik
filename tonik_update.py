@@ -15,6 +15,18 @@ def schedule(cmd, restart, version):
     )
 
 
+def replace_tool(cmd, version):
+    source, tag = cmd[-1].rsplit("@", 1)
+    try:
+        subprocess.run(cmd, check=True)
+        installed = subprocess.check_output(["tonik", "version"], text=True, timeout=30)
+        if installed.strip() != "tonik " + tag.removeprefix("v"):
+            raise RuntimeError("Unexpected installed version")
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        subprocess.run([*cmd[:-1], source + "@v" + version], check=True)
+        raise
+
+
 def install(cmd, restart, version):
     time.sleep(2)
     status = subprocess.check_output(["tonik", "status"], text=True)
@@ -26,10 +38,7 @@ def install(cmd, restart, version):
     try:
         if running and "State: off" not in subprocess.check_output(["tonik", "status"], text=True):
             return 1
-        if subprocess.run(cmd, check=False).returncode:
-            if "tonik " not in subprocess.check_output(["uv", "tool", "list"], text=True):
-                subprocess.run([*cmd[:-1], cmd[-1].split("@")[0] + "@v" + version], check=True)
-            return 1
+        replace_tool(cmd, version)
         return 0
     finally:
         if running and restart:

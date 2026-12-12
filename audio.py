@@ -157,10 +157,8 @@ class AudioPlayer:
         volume: Optional[float] = None,
         request_id: Optional[str] = None,
     ) -> None:
-        import sounddevice as sd
 
         self.request_id = request_id
-        self._sd = sd
         self.sample_rate = int(sample_rate)
         self.samples = normalize_loudness(samples, self.sample_rate)
         self.total_frames = int(self.samples.shape[0])
@@ -184,7 +182,9 @@ class AudioPlayer:
         self._stopped = False
         self._finished = False
         self._levels = np.zeros(18, dtype=np.float32)
-        self._stream: Optional[sd.OutputStream] = None
+        self._weights = 5.2 * (1 - 0.25 * np.linspace(-1, 1, 18, dtype=np.float32) ** 2)
+        self._meter_size = 0
+        self._stream = None
 
     @property
     def duration(self) -> float:
@@ -222,6 +222,9 @@ class AudioPlayer:
             return self._levels.copy()
 
     def start(self) -> None:
+        import sounddevice as sd
+
+        self._sd = sd
         def _cb(outdata: np.ndarray, frames: int, _t, _s) -> None:
             self._audio_callback(outdata, frames)
 
@@ -256,10 +259,11 @@ class AudioPlayer:
                 self._levels *= 0.5
                 raise self._sd.CallbackStop()
 
-            chunk = self.samples[self._cursor : end] * self._volume
-            self._clipped += int(np.count_nonzero(np.abs(chunk) > 1))
-            np.clip(chunk, -1.0, 1.0, out=chunk)
-            outdata[:chunk_len, 0] = chunk
+            chunk = outdata[:chunk_len, 0]
+            np.multiply(self.samples[self._cursor : end], self._volume, out=chunk)
+            if self._volume > 1:
+                self._clipped += int(np.count_nonzero(np.abs(chunk) > 1))
+                np.clip(chunk, -1.0, 1.0, out=chunk)
             if chunk_len < frames:
                 outdata[chunk_len:, 0] = 0.0
             self._cursor = end
@@ -273,13 +277,16 @@ class AudioPlayer:
             rms = float(np.sqrt(np.mean(chunk * chunk))) if chunk.size else 0.0
             target = np.full(bars, min(1.0, rms * 4.5), dtype=np.float32)
         else:
-            slices = np.array_split(chunk, bars)
-            raw = np.array(
-                [float(np.sqrt(np.mean(s * s))) if s.size else 0.0 for s in slices],
-                dtype=np.float32,
-            )
-            pos = np.linspace(-1.0, 1.0, bars, dtype=np.float32)
-            target = np.clip(raw * 5.2 * (1.0 - 0.25 * (pos * pos)), 0.04, 1.0)
+            if self._meter_size != chunk.size:
+                # Preserve array_split's uneven bins for the last audio block.
+                width, extra = divmod(chunk.size, bars)
+                lengths = np.full(bars, width, dtype=np.intp)
+                lengths[:extra] += 1
+                self._starts = lengths.cumsum() - lengths
+                self._lengths = lengths.astype(np.float32)
+                self._meter_size = chunk.size
+            raw = np.sqrt(np.add.reduceat(chunk * chunk, self._starts) / self._lengths)
+            target = np.clip(raw * self._weights, 0.04, 1.0)
         self._levels = self._levels * 0.45 + target * 0.55
 
     def stop(self) -> None:

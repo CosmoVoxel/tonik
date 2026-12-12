@@ -56,7 +56,9 @@ def test_file_inputs(tmp_path):
 
 
 @pytest.mark.parametrize("volume, peak, clipped", [(0, 0, 0), (1, 0.8, 0), (1.5, 1, 2)])
-def test_playback(volume, peak, clipped):
+def test_playback(volume, peak, clipped, monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "sounddevice", None)
     player = audio.AudioPlayer(np.array([0.8, -0.8]), 24000, volume=volume)
     block = np.ones((4, 1))
     assert player.toggle_pause()
@@ -68,6 +70,25 @@ def test_playback(volume, peak, clipped):
     assert block.max() == pytest.approx(peak)
     assert player._clipped == clipped
     assert player.is_finished
+
+
+def test_meter_matches_split():
+    x = np.linspace(-0.2, 0.2, 1024, dtype=np.float32)
+    player = audio.AudioPlayer(x, 24000)
+    for data in (x, x[:53], x):
+        rms = np.array([np.sqrt(np.mean(a*a)) for a in np.array_split(data, 18)])
+        expected = player.get_levels()*0.45 + np.clip(rms*player._weights, 0.04, 1)*0.55
+        player._update_levels(data)
+        np.testing.assert_allclose(player.get_levels(), expected, atol=1e-6)
+
+
+def test_uv_rollback(mocker):
+    import tonik_update
+    run = mocker.patch.object(tonik_update.subprocess, "run")
+    mocker.patch.object(tonik_update.subprocess, "check_output", return_value="tonik 0.1")
+    with pytest.raises(RuntimeError):
+        tonik_update.replace_tool(["uv", "tool", "install", "project@v0.3"], "0.2")
+    assert run.call_args.args[0][-1] == "project@v0.2"
 
 
 def test_volume_persists(tmp_path, monkeypatch):

@@ -526,13 +526,14 @@ def _stage_binaries(release, folder):
         asset = assets[name]
         path = folder / name
         urllib.request.urlretrieve(asset["browser_download_url"], path)
-        if asset.get("digest"):
-            import hashlib
+        if not asset.get("digest"):
+            raise RuntimeError("Release asset has no digest")
+        import hashlib
 
-            with path.open("rb") as stream:
-                actual = hashlib.file_digest(stream, "sha256").hexdigest()
-            if "sha256:" + actual != asset["digest"]:
-                raise RuntimeError("Download digest mismatch")
+        with path.open("rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        if "sha256:" + actual != asset["digest"]:
+            raise RuntimeError("Download digest mismatch")
         if path.stat().st_size != asset["size"] or not asset["size"]:
             raise RuntimeError("Incomplete download")
         if sys.platform != "win32":
@@ -541,7 +542,7 @@ def _stage_binaries(release, folder):
     return staged
 
 
-def _replace_binaries(staged):
+def _replace_binaries(staged, expected=None):
     backups = {}
     try:
         for dest, path in staged.items():
@@ -549,13 +550,19 @@ def _replace_binaries(staged):
             dest.rename(previous)
             backups[dest] = previous
             path.rename(dest)
-        subprocess.run(
+        result = subprocess.run(
             [sys.executable, "version"],
             check=True,
             capture_output=True,
+            text=True,
             timeout=30,
             env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
         )
+        if expected:
+            from packaging.version import Version
+
+            if Version(result.stdout.strip().split()[-1]) != Version(expected):
+                raise RuntimeError("Installed version mismatch")
     except Exception:
         for dest, previous in reversed(backups.items()):
             os.replace(previous, dest)
@@ -618,7 +625,7 @@ def upgrade(
                 dir=Path(sys.executable).resolve().parent, ignore_cleanup_errors=True
             ) as tmp:
                 staged = _stage_binaries(release, Path(tmp))
-                _apply_update(lambda: _replace_binaries(staged), restart)
+                _apply_update(lambda: _replace_binaries(staged, tag), restart)
         elif (Path(__file__).resolve().parent / ".git").exists():
             console.print(f"Source checkout. Release {tag} available. Update this checkout with Git.")
             return
@@ -635,7 +642,9 @@ def upgrade(
                 schedule(cmd, restart, APP_VERSION)
                 console.print("Update scheduled. Check tonik version and status after completion.")
                 return
-            _apply_update(lambda: subprocess.run(cmd, check=True), restart)
+            from tonik_update import replace_tool
+
+            _apply_update(lambda: replace_tool(cmd, APP_VERSION), restart)
         console.print(f"Updated to {tag}.")
     except Exception as exc:
         event("update", "failed", error=type(exc).__name__, level="ERROR")
